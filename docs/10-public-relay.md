@@ -266,14 +266,30 @@ administrator still works at home and from every container.
    SSL tab: **Request a new Certificate** (HTTP challenge, leave **Use DNS
    Challenge** off). npm asks Let's Encrypt, which checks through the VPS's port
    80, so it only works once steps 1 and 10.4 are done.
-4. **Open each host again** and turn on **Force SSL** and **HTTP/2**, then save.
-   On npm 2.15 those switches were not stored when set in the same save that
-   requested the certificate, and plain `http://` kept working at home.
-5. Leave **HSTS** off until everything has settled. Browsers remember it for
-   up to two years, so a mistake made while it is on is hard to undo.
+4. **Open each host again** and turn on **HTTP/2**, then save. On npm 2.15 the
+   switch was not stored when set in the same save that requested the
+   certificate.
+5. **Leave Force SSL off** on these hosts. npm's Force SSL also redirects Let's
+   Encrypt's check address to HTTPS. The first certificate does not suffer from
+   it, because the switch is not on yet, but every renewal does: Let's Encrypt
+   follows the redirect to port 443, checks from abroad, and the country filter
+   of Step 10.4 closes the connection. The renewals then fail every hour without
+   anyone noticing, and the certificates expire after 90 days. Nothing is lost
+   by leaving it off: `acme-relay` already sends every outside visitor on port
+   80 to HTTPS. Only at home, where the names lead straight to npm, a
+   hand-typed `http://` address stays on plain HTTP.
+6. Leave **HSTS** off. npm only offers it together with Force SSL.
 
 npm renews the certificates on its own through the same port-80 path, so keep
-`acme-relay` on the VPS.
+`acme-relay` on the VPS. Prove once that a renewal gets through, now rather than
+in two months:
+
+```bash
+docker exec npm certbot renew --dry-run --non-interactive \
+  --config /etc/letsencrypt.ini --work-dir /tmp/letsencrypt-lib \
+  --logs-dir /tmp/letsencrypt-log --preferred-challenges dns,http \
+  --disable-hook-validation          # ends in "all simulated renewals succeeded"
+```
 
 **Watch the public path.** In Uptime Kuma, one **Keyword** monitor per name, with
 the ntfy notification and **Certificate Expiry Notification** on:
@@ -290,7 +306,14 @@ Check from outside and from home:
 ```bash
 echo | openssl s_client -connect <VPS_IP>:443 -servername jellyfin.yourdomain.tld 2>/dev/null \
   | openssl x509 -noout -subject -issuer -enddate     # CN=jellyfin.yourdomain.tld, Let's Encrypt
-curl -sI http://jellyfin.yourdomain.tld/ | head -3     # 301 to https://
+# Port 80 as an outside visitor sees it. --resolve sends the request to the VPS
+# even at home, where the name leads straight to npm.
+curl -sI --resolve jellyfin.yourdomain.tld:80:<VPS_IP> \
+  http://jellyfin.yourdomain.tld/ | head -3            # 301 to https://
+curl -s -o /dev/null -w '%{http_code}\n' --resolve jellyfin.yourdomain.tld:80:<VPS_IP> \
+  http://jellyfin.yourdomain.tld/.well-known/acme-challenge/x
+                                                       # 404: the check address reaches npm.
+                                                       # 301 means Force SSL is on and renewals will fail
 ```
 
 ## Step 10.7 — Seerr on the relay: administrators stay home
@@ -493,7 +516,7 @@ name instead, and the service decides what a visitor from outside may do.
 
 1. In npm, edit the Jellyfin proxy host → **Custom Locations** → add
    `/jellylab-push`, scheme `http`, host `jellylab-push`, port `8099`. Check
-   afterwards that Force SSL is still on (Step 10.6).
+   afterwards that Force SSL is still off (Step 10.6).
 2. `INTERNAL_NETWORKS` and `RELAY_NETWORKS` on `jellylab-push` in
    `docker-compose.yml` are the same as on seerr-guard. npm's custom location
    sets `X-Forwarded-For` to the connecting address itself, so a visitor cannot

@@ -308,8 +308,8 @@ Publishing it through the relay makes the body reachable from anywhere.
    `server_name` ([Step 10.4](10-public-relay.md), [Step 10.6](10-public-relay.md)).
 3. **npm.** A proxy host → `ntfy`:`80`, **Websockets Support on** (ntfy
    subscribes over a long-lived stream), then request the certificate, then in
-   a **second save** switch on Force SSL and HTTP/2 ([Step 10.6](10-public-relay.md)
-   explains why it must be a second save).
+   a **second save** switch on HTTP/2. Leave Force SSL off
+   ([Step 10.6](10-public-relay.md) explains both).
 4. **Refuse writes from outside.** In the host's **Advanced** tab:
 
    ```nginx
