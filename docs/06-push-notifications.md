@@ -205,6 +205,7 @@ removes that requirement.
 | Fake download removed | torrent guard ([Phase 9](09-torrent-guard.md)) | `Fake download removed: a show S4E10` |
 | Request approved / declined / failed | Seerr | request title |
 | Request still not here | jellylab-push (`stale.mjs`) | `Still not here after 18 days: a film (2015)` with why |
+| Certificate cannot renew | cert-guard ([Phase 10](10-public-relay.md#a-certificate-cannot-renew)) | `Action needed: website certificate cannot renew` with the date, what happens, what to do and why |
 
 The last one is sent once per request, when a title has been downloadable for
 14 days (`STALE_DAYS`) and still has not arrived: counted from the later of the

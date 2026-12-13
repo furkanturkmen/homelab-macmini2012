@@ -316,6 +316,60 @@ curl -s -o /dev/null -w '%{http_code}\n' --resolve jellyfin.yourdomain.tld:80:<V
                                                        # 301 means Force SSL is on and renewals will fail
 ```
 
+### A certificate cannot renew
+
+Kuma's expiry notification is a countdown: three messages per name, at 21, 14
+and 7 days, worded like every other Kuma message and sent to the same place.
+Here nine of them arrived and nobody took them for "act now", so the
+certificates ran out while npm had been failing to renew them every hour for
+weeks.
+
+[`scripts/cert-guard.py`](../scripts/cert-guard.py) reports the failure itself.
+Once a day it asks npm which certificates it renews and reads npm's renewal
+log. It speaks up when a renewal has failed on two days in a row, or when less
+than a quarter of a certificate's lifetime is left whatever the log says. Then
+it sends one message for all names, every day until it is fixed, at the loudest
+priority in the last week, and one "Fixed" afterwards. Otherwise it is silent.
+
+```
+Action needed: website certificate cannot renew
+
+jellyfin.yourdomain.tld and seerr.yourdomain.tld: the security certificate
+runs out in 24 days, on 13 March.
+
+The homelab tried to renew it by itself and failed.
+
+If nothing is done: from 13 March everyone gets a "not secure" error and the
+apps stop connecting.
+
+What to do: see "A certificate cannot renew" in docs/10-public-relay.md
+
+Why it failed: Let's Encrypt could not reach the site.
+```
+
+```bash
+cp scripts/cert-guard.py ~/homelab-scripts/ && chmod 755 ~/homelab-scripts/cert-guard.py
+python3 ~/homelab-scripts/cert-guard.py --dry-run          # what it sees, sends nothing
+python3 ~/homelab-scripts/cert-guard.py --example --send   # the alert, once, marked TEST
+crontab -e
+# 0 9 * * * /usr/bin/python3 $HOME/homelab-scripts/cert-guard.py >> $HOME/homelab-scripts/cert-guard.log 2>&1
+```
+
+It sends through the ntfy of [Phase 6](06-push-notifications.md) and finds the
+stack the way vpn-guard does (`HOMELAB_DIR`, `HOMELAB_STATE_DIR`).
+`CERT_GUARD_HELP` in `.env` replaces the "What to do" sentence with your own,
+for whoever reads the message in your household.
+
+When the message comes, check in this order:
+
+1. **Force SSL** is off on the public hosts (step 5 above). The second `curl`
+   in the block above must print `404`, not `301`.
+2. **`acme-relay`** is still enabled on the VPS and lists the name
+   (`nginx -T | grep -A3 acme-challenge` there).
+3. **The name still points at the VPS:** `nslookup jellyfin.yourdomain.tld 9.9.9.9`.
+4. Then run the dry-run renewal from earlier in this step. Its last lines name
+   the certificate and the reason.
+
 ## Step 10.7 — Seerr on the relay: administrators stay home
 
 Seerr checks a Jellyfin sign-in by asking Jellyfin from inside Docker, which
