@@ -3,6 +3,9 @@ import contextlib
 import importlib.util
 import io
 import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -52,6 +55,7 @@ def cert(name, domain, days_left, now, lifetime=90):
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=UTC)
 T1 = datetime(2026, 12, 9, 19, 41, tzinfo=UTC)   # a log written then
 T2 = datetime(2026, 12, 13, 22, 13, tzinfo=UTC)  # and a newer one
+OLD_END = '2026-12-13T22:59:57+00:00'            # end date of a certificate since replaced
 TODAY = '2026-12-14'
 YESTERDAY = '2026-12-13'
 
@@ -155,11 +159,31 @@ class Assess(unittest.TestCase):
 
     def test_fixed_once(self):
         certs = [cert('npm-3', 'push.yourdomain.tld', 89, NOW)]
-        action, state = cg.assess(certs, {}, {'alerted': ['npm-3'], 'failed_on': {'npm-3': YESTERDAY}}, NOW)
+        action, state = cg.assess(certs, {}, {'alerted': {'npm-3': OLD_END}, 'failed_on': {'npm-3': YESTERDAY}}, NOW)
         self.assertEqual(action['kind'], 'fixed')
         self.assertEqual([c.name for c in action['certs']], ['npm-3'])
         again, _ = cg.assess(certs, {}, state, NOW)
         self.assertIsNone(again)
+
+    def test_no_fixed_without_a_new_certificate(self):
+        # The failure dropped out of the logs, but the certificate is the same one.
+        certs = [cert('npm-3', 'push.yourdomain.tld', 40, NOW)]
+        told = {'npm-3': certs[0].not_after.isoformat()}
+        action, state = cg.assess(certs, {}, {'alerted': told}, NOW)
+        self.assertIsNone(action)
+        self.assertEqual(state['alerted'], told)
+
+    def test_alert_remembers_the_end_date_it_warned_about(self):
+        certs = [cert('npm-3', 'push.yourdomain.tld', 40, NOW)]
+        _, state = cg.assess(certs, {'npm-3': 'x'}, {'failed_on': {'npm-3': YESTERDAY}}, NOW)
+        self.assertEqual(state['alerted'], {'npm-3': certs[0].not_after.isoformat()})
+
+    def test_odd_state_does_not_crash(self):
+        certs = [cert('npm-3', 'push.yourdomain.tld', 40, NOW)]
+        for odd in ({'failed_on': None}, {'failed_on': []}, {'alerted': None}, {'alerted': ['npm-3']}, {'last_sent': 5}):
+            action, state = cg.assess(certs, {'npm-3': 'x'}, odd, NOW)
+            self.assertIsNone(action)
+            self.assertEqual(state['failed_on'], {'npm-3': TODAY})
 
     def test_recovered_failure_forgets_first_day(self):
         certs = [cert('npm-3', 'push.yourdomain.tld', 40, NOW)]
@@ -265,12 +289,12 @@ class Run(unittest.TestCase):
 
     def test_npm_down_changes_nothing(self):
         for certs, logs in ((None, ((T1, LOG_FAIL),)), (FAILING_CERTS, None)):
-            box = Box(certs=certs, logs=logs, state={'alerted': ['npm-3']})
+            box = Box(certs=certs, logs=logs, state={'alerted': {'npm-3': OLD_END}})
             box.run()
             self.assertEqual((box.sent, box.saved), ([], []))
 
     def test_no_certificates_is_silent(self):
-        box = Box(certs='', state={'alerted': ['npm-3']})
+        box = Box(certs='', state={'alerted': {'npm-3': OLD_END}})
         box.run()
         self.assertEqual((box.sent, box.saved), ([], []))
 
@@ -294,7 +318,7 @@ class Run(unittest.TestCase):
         box.run()
         self.assertEqual(len(box.sent), 1)
         self.assertNotEqual(box.saved[-1].get('last_sent'), TODAY)
-        self.assertEqual(box.saved[-1].get('alerted'), [])
+        self.assertEqual(box.saved[-1].get('alerted'), {})
         box.run()
         self.assertEqual(len(box.sent), 2)
 
@@ -303,23 +327,43 @@ class Run(unittest.TestCase):
         box.run()
         self.assertEqual(box.sent, ['Action needed: website certificate cannot renew'])
         self.assertEqual(box.saved[-1]['last_sent'], TODAY)
-        self.assertEqual(box.saved[-1]['alerted'], ['npm-3'])
+        self.assertEqual(box.saved[-1]['alerted'], {'npm-3': '2027-01-23T22:59:57+00:00'})
         box.run()
         self.assertEqual(len(box.sent), 1)
 
     def test_fixed_goes_out_after_an_alert(self):
-        box = Box(logs=((T2, LOG_OK_NPM3), (T1, LOG_FAIL)), state={'alerted': ['npm-3'], 'last_sent': TODAY})
+        box = Box(logs=((T2, LOG_OK_NPM3), (T1, LOG_FAIL)), state={'alerted': {'npm-3': OLD_END}, 'last_sent': TODAY})
         box.run()
         self.assertEqual(box.sent, ['Fixed: website certificates renew again'])
-        self.assertEqual(box.saved[-1]['alerted'], [])
+        self.assertEqual(box.saved[-1]['alerted'], {})
 
     def test_renewed_by_hand_counts_as_fixed(self):
         # Same failing log, but the certificate on disk is newer than it.
         fresh = CERTS_TEXT.replace('notBefore=Sep 14 22:59:58 2026 GMT', 'notBefore=Dec 13 22:15:20 2026 GMT') \
                           .replace('notAfter=Dec 13 22:59:57 2026 GMT', 'notAfter=Mar 13 22:15:19 2027 GMT')
-        box = Box(certs=fresh, state={'alerted': ['npm-3'], 'failed_on': {'npm-3': YESTERDAY}})
+        box = Box(certs=fresh, state={'alerted': {'npm-3': OLD_END}, 'failed_on': {'npm-3': YESTERDAY}})
         box.run()
         self.assertEqual(box.sent, ['Fixed: website certificates renew again'])
+
+    def test_renewed_by_hand_within_the_hour(self):
+        # Let's Encrypt dates a certificate an hour back, so a failure half an
+        # hour before a hand renewal is later than notBefore. The file's own
+        # write time is what says the certificate came after it.
+        failed_at = datetime(2026, 12, 13, 21, 41, tzinfo=UTC)
+        written = int(datetime(2026, 12, 13, 22, 10, tzinfo=UTC).timestamp())
+        fresh = CERTS_TEXT.replace('notBefore=Sep 14 22:59:58 2026 GMT', f'issued={written}\nnotBefore=Dec 13 21:10:00 2026 GMT') \
+                          .replace('notAfter=Dec 13 22:59:57 2026 GMT', 'notAfter=Mar 13 21:09:59 2027 GMT')
+        self.assertEqual(cg.parse_certs(fresh)[2].issued, datetime(2026, 12, 13, 22, 10, tzinfo=UTC))
+        box = Box(certs=fresh, logs=((failed_at, LOG_FAIL),), state={'failed_on': {'npm-3': '2026-12-01'}})
+        box.run()
+        self.assertEqual(box.sent, [])
+        self.assertEqual(box.saved[-1]['failed_on'], {})
+
+    def test_unreadable_certificate_is_logged(self):
+        box = Box(certs=FAILING_CERTS + '== npm-9\nCould not open file\n', state=self.SECOND_DAY)
+        box.run()
+        self.assertIn('npm-9: has a renewal file but no readable certificate', box.printed.getvalue())
+        self.assertEqual(len(box.sent), 1)
 
     def test_dry_run_sends_and_saves_nothing(self):
         box = Box(state=self.SECOND_DAY)
@@ -329,6 +373,48 @@ class Run(unittest.TestCase):
         self.assertIn('push.yourdomain.tld: 40 days left, failing since 2026-12-13', shown)
         self.assertIn('jellyfin.yourdomain.tld: 40 days left, ok', shown)
         self.assertIn('Would send:\nAction needed: website certificate cannot renew', shown)
+
+
+class Env(unittest.TestCase):
+    def read(self, line):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, cg.ENV_FILE = cg.ENV_FILE, os.path.join(tmp, '.env')
+            try:
+                with open(cg.ENV_FILE, 'w') as f:
+                    f.write(f'OTHER=1\n{line}\n')
+                return cg.env('CERT_GUARD_HELP')
+            finally:
+                cg.ENV_FILE = old
+
+    def test_env_keeps_quotes_inside_a_value(self):
+        self.assertEqual(self.read('CERT_GUARD_HELP=say "renewal is failing"'), 'say "renewal is failing"')
+
+    def test_env_drops_quotes_around_a_value(self):
+        self.assertEqual(self.read('CERT_GUARD_HELP="call me"'), 'call me')
+        self.assertEqual(self.read("CERT_GUARD_HELP='call me'"), 'call me')
+
+
+@unittest.skipUnless(shutil.which('sh') and shutil.which('openssl'), 'needs sh and openssl')
+class ListCerts(unittest.TestCase):
+    """The shell that runs inside npm, against a folder laid out like npm's."""
+
+    def test_a_missing_certificate_does_not_hide_the_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tmp.replace('\\', '/')
+            for name in ('npm-1', 'npm-2'):
+                open(os.path.join(tmp, f'{name}.conf'), 'w').close()
+            os.makedirs(os.path.join(tmp, 'live', 'npm-1'))
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '90',
+                            '-subj', '/CN=a.yourdomain.tld', '-addext', 'subjectAltName=DNS:a.yourdomain.tld',
+                            '-keyout', f'{root}/key.pem', '-out', f'{root}/live/npm-1/cert.pem'],
+                           check=True, capture_output=True, env={**os.environ, 'MSYS_NO_PATHCONV': '1'})
+            script = cg.LIST_CERTS.replace('/etc/letsencrypt/renewal', root).replace('/etc/letsencrypt/live', f'{root}/live')
+            done = subprocess.run(['sh', '-c', script], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        certs = cg.parse_certs(done.stdout)
+        self.assertEqual([(c.name, c.domains) for c in certs], [('npm-1', ['a.yourdomain.tld'])])
+        self.assertLess(abs((certs[0].issued - datetime.now(UTC)).total_seconds()), 300)
+        self.assertEqual(cg.unreadable(done.stdout, certs), ['npm-2'])
 
 
 if __name__ == '__main__':

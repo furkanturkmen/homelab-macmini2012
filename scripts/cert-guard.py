@@ -61,14 +61,18 @@ NPM = 'npm'
 NTFY = 'http://localhost:8095'
 HELP_DEFAULT = 'see "A certificate cannot renew" in docs/10-public-relay.md'
 
-# One block per certificate npm still renews: its name, then what openssl says.
+# One block per certificate npm still renews: its name, when its file was
+# written, then what openssl says. It ends in true so that one unreadable
+# certificate cannot pass for an npm that does not answer.
 LIST_CERTS = r"""
 for conf in /etc/letsencrypt/renewal/*.conf; do
   [ -e "$conf" ] || continue
   name=$(basename "$conf" .conf)
   echo "== $name"
+  echo "issued=$(stat -L -c %Y "/etc/letsencrypt/live/$name/cert.pem" 2>/dev/null)"
   openssl x509 -in "/etc/letsencrypt/live/$name/cert.pem" -noout -startdate -enddate -ext subjectAltName 2>&1
 done
+true
 """
 
 # npm runs certbot once per certificate that is due, every hour, and each run
@@ -85,7 +89,9 @@ true
 URGENT_DAYS = 7          # the last week is sent at ntfy's loudest priority
 BACKSTOP_SHARE = 4       # report with less than 1/4 of the lifetime left
 
-Cert = namedtuple('Cert', 'name domains not_before not_after')
+# issued is when the certificate file was written: the moment it was really
+# made. Let's Encrypt dates not_before an hour earlier than that.
+Cert = namedtuple('Cert', 'name domains not_before not_after issued', defaults=(None,))
 
 REASONS = (
     (('dns problem', 'nxdomain', 'no valid ip'),
@@ -113,15 +119,24 @@ def parse_certs(text):
     certs = []
     for block in text.split('== ')[1:]:
         lines = block.splitlines()
-        dates, domains = {}, []
+        dates, domains, issued = {}, [], None
         for line in lines[1:]:
             key, _, value = line.partition('=')
             if key in ('notBefore', 'notAfter'):
                 dates[key] = openssl_date(value)
+            elif key == 'issued' and value.strip().isdigit():
+                issued = datetime.fromtimestamp(int(value), timezone.utc)
             domains += re.findall(r'DNS:([^,\s]+)', line)
         if len(dates) == 2 and domains:
-            certs.append(Cert(lines[0].strip(), domains, dates['notBefore'], dates['notAfter']))
+            certs.append(Cert(lines[0].strip(), domains, dates['notBefore'], dates['notAfter'],
+                              issued or dates['notBefore']))
     return certs
+
+
+def unreadable(text, certs):
+    """Names npm renews whose certificate could not be read."""
+    listed = [block.splitlines()[0].strip() for block in text.split('== ')[1:] if block.strip()]
+    return sorted(set(listed) - {c.name for c in certs})
 
 
 def parse_logs(text):
@@ -198,27 +213,33 @@ def assess(certs, fails, state, now):
     """
     today = now.date().isoformat()
     known = {c.name: c for c in certs}
-    first_seen = state.get('failed_on', {})
+    first_seen = state.get('failed_on') if isinstance(state.get('failed_on'), dict) else {}
+    told = state.get('alerted') if isinstance(state.get('alerted'), dict) else {}
     failed_on = {name: first_seen.get(name, today) for name in fails if name in known}
 
     bad = [c for c in certs if failed_on.get(c.name, today) < today or nearly_out(c, now)]
     bad.sort(key=lambda c: (c.not_after, c.name))
     bad_names = {c.name for c in bad}
-    mended = [known[n] for n in state.get('alerted', [])
-              if n in known and n not in bad_names and n not in fails]
+    # Mended means replaced: a new certificate with a new end date. A failure
+    # that merely dropped out of the logs proves nothing, so it stays "told"
+    # and nothing is said.
+    mended = [known[n] for n, end in told.items()
+              if n in known and n not in bad_names and n not in fails
+              and known[n].not_after.isoformat() != end]
 
-    new_state = {'failed_on': failed_on, 'alerted': sorted(n for n in state.get('alerted', []) if n in known)}
-    if state.get('last_sent'):
+    new_state = {'failed_on': failed_on, 'alerted': {n: end for n, end in told.items() if n in known}}
+    if isinstance(state.get('last_sent'), str):
         new_state['last_sent'] = state['last_sent']
 
     if bad:
         if state.get('last_sent') == today:
             return None, new_state
-        new_state['alerted'] = sorted(set(new_state['alerted']) | bad_names)
+        new_state['alerted'].update({c.name: c.not_after.isoformat() for c in bad})
         why = next((fails[c.name] for c in bad if c.name in fails), None)
         return {'kind': 'alert', 'certs': bad, 'why': why}, new_state
     if mended:
-        new_state['alerted'] = []
+        for cert in mended:
+            del new_state['alerted'][cert.name]
         return {'kind': 'fixed', 'certs': sorted(mended, key=lambda c: (c.not_after, c.name))}, new_state
     return None, new_state
 
@@ -268,7 +289,10 @@ def env(name):
         with open(ENV_FILE) as f:
             for line in f:
                 if line.startswith(f'{name}='):
-                    return line.split('=', 1)[1].strip().strip('"\'')
+                    value = line.split('=', 1)[1].strip()
+                    if len(value) > 1 and value[0] == value[-1] and value[0] in '"\'':
+                        value = value[1:-1]
+                    return value
     except OSError:
         pass
     return ''
@@ -334,6 +358,8 @@ def look(read_certs, read_logs):
         log('npm cannot be asked (stopped or restarting?), no verdict')
         return None
     certs = parse_certs(text)
+    for name in unreadable(text, certs):
+        log(f'{name}: has a renewal file but no readable certificate, not watched')
     if not certs:
         log('npm renews no certificates, nothing to watch')
         return None
@@ -341,7 +367,7 @@ def look(read_certs, read_logs):
     if logs is None:
         log('npm stopped answering halfway, no verdict')
         return None
-    return certs, failures(logs, issued={c.name: c.not_before for c in certs})
+    return certs, failures(logs, issued={c.name: c.issued for c in certs})
 
 
 def describe(cert, fails, new_state, now):
@@ -376,7 +402,7 @@ def run(now, read_certs=read_certs, read_logs=read_logs, notify=notify,
                 new_state['last_sent'] = now.date().isoformat()
         else:
             # Not delivered, so nothing was said: keep who has been told as it was.
-            new_state['alerted'] = state.get('alerted', [])
+            new_state['alerted'] = state['alerted'] if isinstance(state.get('alerted'), dict) else {}
     save_state(new_state)
 
 
