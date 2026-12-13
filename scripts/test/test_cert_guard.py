@@ -1,5 +1,7 @@
 """Tests for scripts/cert-guard.py. Run: python -m unittest discover -s scripts/test -v"""
+import contextlib
 import importlib.util
+import io
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -48,6 +50,8 @@ def cert(name, domain, days_left, now, lifetime=90):
 
 
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=UTC)
+T1 = datetime(2026, 12, 9, 19, 41, tzinfo=UTC)   # a log written then
+T2 = datetime(2026, 12, 13, 22, 13, tzinfo=UTC)  # and a newer one
 TODAY = '2026-12-14'
 YESTERDAY = '2026-12-13'
 
@@ -67,16 +71,28 @@ class ParseCerts(unittest.TestCase):
 
 class Failures(unittest.TestCase):
     def test_failures_newest_log_wins(self):
-        self.assertEqual(cg.failures([LOG_OK_NPM3, LOG_FAIL]), {})
-        self.assertIn('Connection reset by peer', cg.failures([LOG_FAIL, LOG_OK_NPM3])['npm-3'])
+        self.assertEqual(cg.failures([(T2, LOG_OK_NPM3), (T1, LOG_FAIL)]), {})
+        self.assertIn('Connection reset by peer', cg.failures([(T2, LOG_FAIL), (T1, LOG_OK_NPM3)])['npm-3'])
+
+    def test_failure_older_than_certificate_is_ignored(self):
+        # Renewed by hand since, so npm's log never heard of the success.
+        self.assertEqual(cg.failures([(T1, LOG_FAIL)], issued={'npm-3': T2}), {})
+        self.assertIn('npm-3', cg.failures([(T2, LOG_FAIL)], issued={'npm-3': T1}))
+
+    def test_parse_logs(self):
+        text = '@@ 1797203641\nfirst\nsecond\n@@ 1797200041\n@@ not-a-time\nlost\n'
+        self.assertEqual(cg.parse_logs(text), [
+            (datetime.fromtimestamp(1797203641, UTC), 'first\nsecond'),
+            (datetime.fromtimestamp(1797200041, UTC), '')])
+        self.assertEqual(cg.parse_logs(''), [])
 
     def test_failure_without_detail_uses_error_text(self):
         log = '2026-12-09 19:41:41,223:ERROR:certbot._internal.renewal:Failed to renew certificate npm-2 with error: Boom.\n'
-        self.assertEqual(cg.failures([log]), {'npm-2': 'Boom.'})
+        self.assertEqual(cg.failures([(T1, log)]), {'npm-2': 'Boom.'})
 
     def test_skipped_counts_as_fine(self):
         log = '  /etc/letsencrypt/live/npm-3/fullchain.pem expires on 2027-03-13 (skipped)\n'
-        self.assertEqual(cg.failures([log, LOG_FAIL]), {})
+        self.assertEqual(cg.failures([(T2, log), (T1, LOG_FAIL)]), {})
 
 
 class Wording(unittest.TestCase):
@@ -212,6 +228,107 @@ class Message(unittest.TestCase):
         self.assertEqual(title, 'Fixed: website certificates renew again')
         self.assertEqual(body, 'jellyfin.yourdomain.tld: renewed, valid until 13 March. Nothing to do.')
         self.assertEqual((priority, tags), ('default', 'white_check_mark'))
+
+
+FAILING_CERTS = CERTS_TEXT.replace('notAfter=Dec 13 22:59:57 2026 GMT', 'notAfter=Jan 23 22:59:57 2027 GMT') \
+                          .replace('notBefore=Sep 14 22:59:58 2026 GMT', 'notBefore=Oct 25 22:59:58 2026 GMT')
+
+
+class Box:
+    """Stands in for npm, ntfy and the state file."""
+
+    def __init__(self, certs=FAILING_CERTS, logs=((T1, LOG_FAIL),), state=None, send_ok=True):
+        self.certs, self.logs, self.state, self.send_ok = certs, logs, state or {}, send_ok
+        self.sent, self.saved = [], []
+
+    def run(self, dry=False):
+        self.printed = io.StringIO()
+        with contextlib.redirect_stdout(self.printed):
+            self._run(dry)
+
+    def _run(self, dry):
+        cg.run(NOW, read_certs=lambda: self.certs,
+               read_logs=lambda: None if self.logs is None else list(self.logs),
+               notify=self.notify, load_state=lambda: dict(self.state), save_state=self.save, dry=dry)
+
+    def notify(self, title, body, priority, tags):
+        self.sent.append(title)
+        return self.send_ok
+
+    def save(self, state):
+        self.saved.append(state)
+        self.state = state
+
+
+class Run(unittest.TestCase):
+    SECOND_DAY = {'failed_on': {'npm-3': YESTERDAY}}
+
+    def test_npm_down_changes_nothing(self):
+        for certs, logs in ((None, ((T1, LOG_FAIL),)), (FAILING_CERTS, None)):
+            box = Box(certs=certs, logs=logs, state={'alerted': ['npm-3']})
+            box.run()
+            self.assertEqual((box.sent, box.saved), ([], []))
+
+    def test_no_certificates_is_silent(self):
+        box = Box(certs='', state={'alerted': ['npm-3']})
+        box.run()
+        self.assertEqual((box.sent, box.saved), ([], []))
+
+    def test_bad_state_file_is_empty(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            old, cg.STATE_FILE = cg.STATE_FILE, os.path.join(tmp, 'state.json')
+            try:
+                self.assertEqual(cg.load_state(), {})
+                for junk in ('', 'not json', '[1, 2]'):
+                    with open(cg.STATE_FILE, 'w') as f:
+                        f.write(junk)
+                    self.assertEqual(cg.load_state(), {})
+                cg.save_state({'last_sent': TODAY})
+                self.assertEqual(cg.load_state(), {'last_sent': TODAY})
+            finally:
+                cg.STATE_FILE = old
+
+    def test_failed_send_is_retried(self):
+        box = Box(state=self.SECOND_DAY, send_ok=False)
+        box.run()
+        self.assertEqual(len(box.sent), 1)
+        self.assertNotEqual(box.saved[-1].get('last_sent'), TODAY)
+        self.assertEqual(box.saved[-1].get('alerted'), [])
+        box.run()
+        self.assertEqual(len(box.sent), 2)
+
+    def test_successful_send_marks_day(self):
+        box = Box(state=self.SECOND_DAY)
+        box.run()
+        self.assertEqual(box.sent, ['Action needed: website certificate cannot renew'])
+        self.assertEqual(box.saved[-1]['last_sent'], TODAY)
+        self.assertEqual(box.saved[-1]['alerted'], ['npm-3'])
+        box.run()
+        self.assertEqual(len(box.sent), 1)
+
+    def test_fixed_goes_out_after_an_alert(self):
+        box = Box(logs=((T2, LOG_OK_NPM3), (T1, LOG_FAIL)), state={'alerted': ['npm-3'], 'last_sent': TODAY})
+        box.run()
+        self.assertEqual(box.sent, ['Fixed: website certificates renew again'])
+        self.assertEqual(box.saved[-1]['alerted'], [])
+
+    def test_renewed_by_hand_counts_as_fixed(self):
+        # Same failing log, but the certificate on disk is newer than it.
+        fresh = CERTS_TEXT.replace('notBefore=Sep 14 22:59:58 2026 GMT', 'notBefore=Dec 13 22:15:20 2026 GMT') \
+                          .replace('notAfter=Dec 13 22:59:57 2026 GMT', 'notAfter=Mar 13 22:15:19 2027 GMT')
+        box = Box(certs=fresh, state={'alerted': ['npm-3'], 'failed_on': {'npm-3': YESTERDAY}})
+        box.run()
+        self.assertEqual(box.sent, ['Fixed: website certificates renew again'])
+
+    def test_dry_run_sends_and_saves_nothing(self):
+        box = Box(state=self.SECOND_DAY)
+        box.run(dry=True)
+        self.assertEqual((box.sent, box.saved), ([], []))
+        shown = box.printed.getvalue()
+        self.assertIn('push.yourdomain.tld: 40 days left, failing since 2026-12-13', shown)
+        self.assertIn('jellyfin.yourdomain.tld: 40 days left, ok', shown)
+        self.assertIn('Would send:\nAction needed: website certificate cannot renew', shown)
 
 
 if __name__ == '__main__':

@@ -42,9 +42,45 @@ What it leaves alone:
 --example prints the alert as it would read if today's certificates were
 failing; with --send it is also delivered once, marked TEST.
 """
+import base64
+import json
+import os
 import re
+import subprocess
+import sys
+import time
+import urllib.request
 from collections import namedtuple
 from datetime import datetime, timezone
+
+COMPOSE_DIR = os.path.expanduser(os.environ.get('HOMELAB_DIR', '~/homelab'))
+STATE_DIR = os.path.expanduser(os.environ.get('HOMELAB_STATE_DIR', '~/homelab-scripts'))
+ENV_FILE = os.path.join(COMPOSE_DIR, '.env')
+STATE_FILE = os.path.join(STATE_DIR, '.cert-guard-state.json')
+NPM = 'npm'
+NTFY = 'http://localhost:8095'
+HELP_DEFAULT = 'see "A certificate cannot renew" in docs/10-public-relay.md'
+
+# One block per certificate npm still renews: its name, then what openssl says.
+LIST_CERTS = r"""
+for conf in /etc/letsencrypt/renewal/*.conf; do
+  [ -e "$conf" ] || continue
+  name=$(basename "$conf" .conf)
+  echo "== $name"
+  openssl x509 -in "/etc/letsencrypt/live/$name/cert.pem" -noout -startdate -enddate -ext subjectAltName 2>&1
+done
+"""
+
+# npm runs certbot once per certificate that is due, every hour, and each run
+# is its own log file. Newest first, each headed by when it was written, and
+# only the lines failures() reads.
+LIST_LOGS = r"""
+for log in $(ls -t /data/logs/letsencrypt.log* 2>/dev/null | head -40); do
+  echo "@@ $(stat -c %Y "$log")"
+  grep -E 'Detail: |Failed to renew certificate|fullchain\.pem .*\((success|skipped)\)' "$log"
+done
+true
+"""
 
 URGENT_DAYS = 7          # the last week is sent at ntfy's loudest priority
 BACKSTOP_SHARE = 4       # report with less than 1/4 of the lifetime left
@@ -88,15 +124,33 @@ def parse_certs(text):
     return certs
 
 
-def failures(logs):
+def parse_logs(text):
+    """What LIST_LOGS prints -> [(when written, its lines)], newest first."""
+    logs = []
+    for block in text.split('@@ ')[1:]:
+        stamp, _, lines = block.partition('\n')
+        try:
+            when = datetime.fromtimestamp(int(stamp), timezone.utc)
+        except ValueError:
+            continue
+        logs.append((when, lines.strip()))
+    return logs
+
+
+def failures(logs, issued=None):
     """Certificate name -> why, for each whose newest mention is a failure.
 
-    logs are whole log files, newest first. Within one file the last word on
-    a certificate counts, and the reason is the Detail line Let's Encrypt gave
-    for that attempt.
+    logs are (when written, text) pairs, newest first. Within one file the
+    last word on a certificate counts, and the reason is the Detail line Let's
+    Encrypt gave for that attempt.
+
+    issued says when each certificate on disk was made. A failure logged
+    before that is history: the certificate has been replaced since, perhaps
+    by hand, where npm's log never heard of it.
     """
+    issued = issued or {}
     verdict = {}
-    for log in logs:
+    for when, log in logs:
         seen, detail = {}, None
         for line in log.splitlines():
             found = DETAIL_RE.match(line)
@@ -112,6 +166,8 @@ def failures(logs):
             if fine:
                 seen[fine.group(1)] = None
         for name, why in seen.items():
+            if why is not None and name in issued and when < issued[name]:
+                why = None
             verdict.setdefault(name, why)
     return {name: why for name, why in verdict.items() if why is not None}
 
@@ -201,3 +257,148 @@ def message(action, now, help_text):
     loud = days <= URGENT_DAYS
     return ('Action needed: website certificate cannot renew', '\n\n'.join(parts),
             'urgent' if loud else 'default', 'rotating_light' if loud else 'warning')
+
+
+def log(msg):
+    print(f"{time.strftime('%F %T')}  {msg}", flush=True)
+
+
+def env(name):
+    try:
+        with open(ENV_FILE) as f:
+            for line in f:
+                if line.startswith(f'{name}='):
+                    return line.split('=', 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return ''
+
+
+def in_npm(script):
+    """Output of a shell script inside npm, or None when npm cannot be asked."""
+    try:
+        r = subprocess.run(['docker', 'exec', NPM, 'sh', '-c', script],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def read_certs():
+    return in_npm(LIST_CERTS)
+
+
+def read_logs():
+    out = in_npm(LIST_LOGS)
+    return None if out is None else parse_logs(out)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_state(state):
+    tmp = f'{STATE_FILE}.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def notify(title, body, priority, tags):
+    """True only when ntfy took the message."""
+    topic, user, pw = env('NTFY_TOPIC'), env('NTFY_USER'), env('NTFY_PASSWORD')
+    if not topic:
+        log('no NTFY_TOPIC in .env, nothing sent')
+        return False
+    req = urllib.request.Request(f'{NTFY}/{topic}', data=body.encode(),
+                                 headers={'Title': title, 'Priority': priority, 'Tags': tags})
+    if user:
+        req.add_header('Authorization', 'Basic ' + base64.b64encode(f'{user}:{pw}'.encode()).decode())
+    try:
+        urllib.request.urlopen(req, timeout=15).read()
+        return True
+    except Exception as e:
+        log(f'ntfy failed: {e}')
+        return False
+
+
+def look(read_certs, read_logs):
+    """(certificates, failures) as npm has them now, or None without a verdict."""
+    text = read_certs()
+    if text is None:
+        log('npm cannot be asked (stopped or restarting?), no verdict')
+        return None
+    certs = parse_certs(text)
+    if not certs:
+        log('npm renews no certificates, nothing to watch')
+        return None
+    logs = read_logs()
+    if logs is None:
+        log('npm stopped answering halfway, no verdict')
+        return None
+    return certs, failures(logs, issued={c.name: c.not_before for c in certs})
+
+
+def describe(cert, fails, new_state, now):
+    days = (cert.not_after - now).days
+    if cert.name in fails:
+        status = f"failing since {new_state['failed_on'][cert.name]}"
+    else:
+        status = 'not renewed' if nearly_out(cert, now) else 'ok'
+    return f"{join_names(cert.domains)}: {days} days left, {status}"
+
+
+def run(now, read_certs=read_certs, read_logs=read_logs, notify=notify,
+        load_state=load_state, save_state=save_state, dry=False):
+    seen = look(read_certs, read_logs)
+    if seen is None:
+        return
+    certs, fails = seen
+    state = load_state()
+    action, new_state = assess(certs, fails, state, now)
+    text = message(action, now, env('CERT_GUARD_HELP') or HELP_DEFAULT) if action else None
+
+    if dry:
+        for cert in certs:
+            print(describe(cert, fails, new_state, now))
+        print('\n'.join(('', 'Would send:', text[0], '', text[1])) if text else 'Nothing to send.')
+        return
+
+    if text:
+        if notify(*text):
+            log(f"sent: {text[0]} ({join_names([c.name for c in action['certs']])})")
+            if action['kind'] == 'alert':
+                new_state['last_sent'] = now.date().isoformat()
+        else:
+            # Not delivered, so nothing was said: keep who has been told as it was.
+            new_state['alerted'] = state.get('alerted', [])
+    save_state(new_state)
+
+
+def example(now, send):
+    """The alert as it would read if every certificate were failing today."""
+    seen = look(read_certs, read_logs)
+    if seen is None:
+        return
+    action = {'kind': 'alert', 'certs': seen[0], 'why': 'Connection reset by peer'}
+    title, body, priority, tags = message(action, now, env('CERT_GUARD_HELP') or HELP_DEFAULT)
+    print(title, '', body, sep='\n')
+    if send:
+        print('\nsent' if notify(f'TEST - {title}', body, priority, tags) else '\nnot sent')
+
+
+def main():
+    now = datetime.now(timezone.utc)
+    if '--example' in sys.argv:
+        example(now, send='--send' in sys.argv)
+    else:
+        run(now, dry='--dry-run' in sys.argv)
+
+
+if __name__ == '__main__':
+    main()
