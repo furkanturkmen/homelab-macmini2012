@@ -48,7 +48,9 @@ const SERVICES = [
     match: (m, at) => at.https && at.host.includes('.') && !isIP(at.host) && !PRIVATE_NAME.test(at.host),
     name: (m, at) => at.host, means: 'people outside the house cannot reach it.', loud: true },
   { key: 'backup', match: (m) => m.type === 'push',
-    name: 'The nightly backup', means: 'the copy of your data outside the house is getting older. Nothing is lost at home.', loud: false },
+    name: 'The nightly backup', means: 'the copy of your data outside the house is getting older. Nothing is lost at home.', loud: false,
+    // A backup does not "answer"; it reports in once a night, or it did not.
+    title: 'The nightly backup did not run', first: 'No backup has reported in since the last one was due.' },
   { key: 'jellyfin', match: on(['jellyfin'], [8096]),
     name: 'Jellyfin', means: 'nobody can watch films or series.', loud: true },
   { key: 'dns', match: (m, at) => m.type === 'dns' && at.port === 53 && (at.own || at.host === 'pihole'),
@@ -115,7 +117,8 @@ export function service(monitor = {}, own = process.env.HOST_LAN_IP) {
     return { key: 'other', name: monitor.name || 'A monitor without a name', means: 'it does not answer.', loud: false };
   }
   const name = typeof found.name === 'function' ? found.name(monitor, at) : found.name;
-  return { key: found.key, name, means: found.means, loud: found.loud };
+  const own_ = found.title ? { title: found.title, first: found.first } : {};
+  return { key: found.key, name, means: found.means, loud: found.loud, ...own_ };
 }
 
 /* -------------------------------------------------------------- the wording */
@@ -175,7 +178,8 @@ const inOrder = (items) => distinct(items).sort((a, b) =>
 
 const longest = (items, now) => howLong(now - Math.min(...items.map((i) => i.since)));
 
-const sayFor = (items) => (items.length === 1 ? `${items[0].service.name} is down` : 'several things are down');
+const titleFor = (item) => item.service.title ?? `${item.service.name} is down`;
+const sayFor = (items) => (items.length === 1 ? titleFor(items[0]) : 'several things are down');
 
 function meaning(items) {
   if (items.length === 1) return `What it means: ${items[0].service.means}`;
@@ -197,7 +201,7 @@ export function downMessage(items, { now, help, stillDownBefore = [] }) {
   const then = helpLine(sayFor(list), help);
   const parts = one
     ? [
-      `${list[0].service.name} has not answered for ${longest(list, now)}.`,
+      list[0].service.first ?? `${list[0].service.name} has not answered for ${longest(list, now)}.`,
       meaning(list),
       `What to do: nothing yet, it often comes back by itself. Still down in an hour? Then ${then}`,
       `Why: ${reason(list[0].why)}`,
@@ -214,7 +218,7 @@ export function downMessage(items, { now, help, stillDownBefore = [] }) {
   const before = [...new Set(stillDownBefore)].filter((name) => !now_.has(name));
   if (before.length) parts.push(`Still down from before: ${joinNames(before)}.`);
   return {
-    title: one ? `${list[0].service.name} is down` : `${list.length} things on the homelab are down`,
+    title: one ? titleFor(list[0]) : `${list.length} things on the homelab are down`,
     body: parts.join('\n\n'),
     priority: loudness(list),
     tags: 'red_circle',
@@ -339,6 +343,13 @@ export function note(state, payload, now) {
   }
   const id = String(monitor.id ?? heartbeat?.monitorID ?? monitor.name);
   const next = structuredClone(state);
+
+  // backup.sh reports "down" itself when it fails, and has by then sent its
+  // own message saying where it stopped. Kuma's part is the other failure:
+  // the backup that never ran, which shows as a missing heartbeat.
+  if (heartbeat?.status === DOWN && service(monitor).key === 'backup' && /backup failed/i.test(String(heartbeat.msg ?? ''))) {
+    return { state, passthrough: null };
+  }
 
   if (heartbeat?.status === DOWN) {
     const waiting = next.recovered.findIndex((e) => String(e.monitor.id ?? e.monitor.name) === id);

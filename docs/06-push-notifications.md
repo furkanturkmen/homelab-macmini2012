@@ -263,6 +263,9 @@ removes that requirement.
 | Request still not here | jellylab-push (`stale.mjs`) | `Still not here after 18 days: a film (2015)` with why |
 | Something is down for 15 minutes | Uptime Kuma, worded by jellylab-push (`kuma.mjs`) | `Jellyfin is down` with what it means, what to do and why |
 | It answers again | same | `Back to normal: Jellyfin` |
+| VPN broke / fixed itself | vpn-guard ([Phase 7](07-qbittorrent-vpn.md)) | `Downloads are paused: the VPN server died` · `Downloads fixed themselves` (quiet) |
+| Backup failed or never ran | backup.sh / Uptime Kuma ([Phase 13](13-backups.md)) | `Last night's backup did not finish` · `The nightly backup did not run` |
+| House unreachable from outside | the relay's home-watch ([Phase 13](13-backups.md)) | `Nobody outside the house can reach the homelab` |
 | Certificate cannot renew | cert-guard ([Phase 10](10-public-relay.md#a-certificate-cannot-renew)) | `Action needed: website certificate cannot renew` with the date, what happens, what to do and why |
 
 "Still not here" is sent once per request, when a title has been downloadable for
@@ -299,6 +302,31 @@ cause; do not chase them one by one.
 3. Only the monitors that use the homelab's own address fail, while the ones
    by container name are fine: the machine's network dropped for a while. It
    usually returns by itself; a cable or switch port if it keeps happening.
+
+**"The nightly backup did not run"** / **"the backup keeps failing"**
+([Phase 13](13-backups.md)). `tail -40 ~/homelab-scripts/backup.log` shows where
+it stopped. The usual causes: the VPN is down (the backup only goes out through
+it), the disk it stages on is full, or the storage key expired. Run
+`~/homelab-scripts/backup.sh` by hand to see it happen.
+
+**"the backup found a damaged database"**. The message names the file. Stop
+that app, run `sqlite3 <file> "REINDEX; PRAGMA integrity_check;"`, start it
+again. Still damaged: restore that one file from the backup of a few days ago.
+
+**"the VPN server died"** / **"downloads are still broken"**
+([Phase 7](07-qbittorrent-vpn.md)). `python3 ~/homelab-scripts/vpn-guard.py
+--dry-run` says what is wrong. A server that answers nothing needs a new
+WireGuard config for another server and `scripts/vpn-swap-config.sh`.
+
+**"downloads stopped to protect my address"**. Leave qBittorrent off. Check
+that it still runs inside the VPN container (`network_mode: "service:gluetun"`
+in the compose file) and what `vpn-guard.py --dry-run` reports, and only start
+it again when the address it shows is the VPN's.
+
+**"the homelab is unreachable from outside"** (sent by the relay, Phase 13).
+Home internet and the homelab's power first. Then `sudo wg show` on the
+homelab: no recent handshake with the relay means the tunnel, a recent one
+means the proxy (`docker compose up -d npm`).
 
 **"certificate renewal is failing"**: see
 [A certificate cannot renew](10-public-relay.md#a-certificate-cannot-renew).

@@ -75,10 +75,23 @@ notify() {  # notify <title> <message> <priority>
     -d "$2" "$NTFY_URL/$NTFY_TOPIC" || true
 }
 
+# The household's own "What to do" sentence (ALERT_HELP in .env, shared with
+# the other alerts); {say} in it becomes what the alert is called.
+help_for() {
+  local text=${ALERT_HELP:-look up \"{say\}\" in docs/06-push-notifications.md}
+  printf '%s' "${text//\{say\}/$1}"
+}
+
 failed() {
   local line=$1
   echo "FAILED at line $line"
-  notify "Backup FAILED" "The offsite backup failed at line $line. See backup.log on the server." 5
+  notify "Last night's backup did not finish" "The copy of your data outside the house was not updated.
+
+If ignored: nothing is lost at home. The outside copy is a day older. One miss is fine; several in a row means a broken disk at home would cost you those days.
+
+What to do: nothing after one miss. After three in a row: $(help_for 'the backup keeps failing')
+
+Why: the backup script stopped at its line $line. The details are in backup.log on the homelab." 4
   [ -n "${KUMA_PUSH_TOKEN:-}" ] && curl -s -o /dev/null --max-time 10 \
     "$KUMA_URL/api/push/$KUMA_PUSH_TOKEN?status=down&msg=backup%20failed" || true
   rm -rf "$STAGING"
@@ -187,16 +200,21 @@ if docker ps --format '{{.Names}}' | grep -qx "$RELAY_CONTAINER"; then
     # and a relay that is down is already being alerted on separately.
     echo "  WARNING: could not reach the relay VPS, continuing without it"
     rm -f "$STAGING/vps/relay-config.tar.gz"
-    notify "Backup: relay config missing" \
-      "Could not fetch the VPS config through the tunnel; the rest was backed up." 3
+    notify "Backup done, one small part missing" \
+      "The relay's settings could not be fetched this time. Everything else was backed up. Nothing to do, unless this comes every night." 2
   fi
 fi
 
 if [ -f "$STAGING/db/INTEGRITY-WARNINGS.txt" ]; then
   echo "--- WARNING: damaged databases (backed up anyway) ---"
   cat "$STAGING/db/INTEGRITY-WARNINGS.txt"
-  notify "Backup: damaged database" \
-    "$(tr '\n' ' ' < "$STAGING/db/INTEGRITY-WARNINGS.txt") - backed up anyway, repair with REINDEX" 4
+  notify "The backup found a damaged database" "One of the homelab's apps has a damaged database. It was backed up anyway and the app may still work.
+
+If ignored: that app can start losing or mixing up its data.
+
+What to do: $(help_for 'the backup found a damaged database')
+
+Why: $(tr '\n' ' ' < "$STAGING/db/INTEGRITY-WARNINGS.txt")" 4
 fi
 
 echo "--- restic backup ---"

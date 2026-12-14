@@ -234,6 +234,7 @@ independently. Put the watcher there:
 
 ```bash
 # from relay/home-watch.sh in this repo; set the topic before installing
+# (and, if you like, your own "What to do" sentence: ALERT_HELP at the top)
 scp relay/home-watch.sh root@<vps>:/usr/local/sbin/
 chmod 700 /usr/local/sbin/home-watch.sh
 echo '*/5 * * * * root /usr/local/sbin/home-watch.sh' > /etc/cron.d/home-watch
@@ -244,8 +245,9 @@ whether the reverse proxy at home still answers through the tunnel. Either one
 failing means the house is unreachable.
 
 It reports through **ntfy.sh**, the public service, rather than your own ntfy —
-for exactly the reason this step exists. Only a one-line status leaves the VPS
-("the relay cannot reach home"), and the topic name is the secret, so generate
+for exactly the reason this step exists. Only a short status message leaves the
+VPS ("Nobody outside the house can reach the homelab", with what it means and
+what to check), and the topic name is the secret, so generate
 it rather than choosing it. Subscribe your phone to that topic on
 `https://ntfy.sh`, separately from your own server.
 

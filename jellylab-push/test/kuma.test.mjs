@@ -523,3 +523,26 @@ test('the waits can really be set', async () => {
     assert.match(compose, new RegExp(`^      ${name}: `, 'm'), name);
   }
 });
+
+/* ------------------------------------------------- the backup's two voices */
+
+const BACKUP = { id: 22, name: 'Backup', type: 'push', url: 'https://', interval: 93600, resendInterval: 1 };
+
+test('a backup that never ran is said in its own words', () => {
+  const m = downMessage([item(BACKUP, 15, 'No heartbeat in the time window')], { now: NOW, help: HELP });
+  assert.equal(m.title, 'The nightly backup did not run');
+  assert.equal(m.body, [
+    'No backup has reported in since the last one was due.',
+    'What it means: the copy of your data outside the house is getting older. Nothing is lost at home.',
+    'What to do: nothing yet, it often comes back by itself. Still down in an hour? Then look up "The nightly backup did not run" in docs/06-push-notifications.md',
+    'Why: it did not report in when it should have.',
+  ].join('\n\n'));
+});
+
+test('a backup that failed has already said so itself', () => {
+  const s = story();
+  s.kuma(0, BACKUP, DOWN, 'backup failed');
+  assert.deepEqual(s.state, normalise(null));
+  s.tick(20);
+  assert.deepEqual(s.said, []);
+});

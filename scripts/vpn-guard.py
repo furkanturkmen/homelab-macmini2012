@@ -128,6 +128,58 @@ def env(name):
     return ''
 
 
+# The "What to do" sentence is the household's own (ALERT_HELP in .env, shared
+# with the other alerts); {say} in it becomes what the alert is called.
+HELP_DEFAULT = 'look up "{say}" in docs/06-push-notifications.md'
+
+
+def words(kind, help_text=None, endpoint='', tries=0, problems=()):
+    """One alert as (title, body, priority, tags), for someone who does not
+    run servers: what happened, what it means, what to do, why."""
+    def helped(say):
+        return (help_text or env('ALERT_HELP') or HELP_DEFAULT).replace('{say}', say)
+
+    why = ', '.join(problems)
+    quiet = 'What it means: nothing new downloads. Watching still works.'
+    if kind == 'leak':
+        return ('Action needed: downloads stopped to protect your address', '\n\n'.join([
+            'Downloads went out through your own internet address instead of the VPN, '
+            'so downloading was switched off straight away.',
+            'If ignored: nothing gets worse. Nothing downloads until this is checked. Watching still works.',
+            'What to do: do not switch qBittorrent back on yourself. '
+            + helped('downloads stopped to protect my address'),
+            'Why: the VPN was running, but traffic did not go through it.',
+        ]), 'urgent', 'rotating_light')
+    if kind == 'silent':
+        server = f'uses ({endpoint})' if endpoint else 'uses'
+        return ('Downloads are paused: the VPN server died', '\n\n'.join([
+            f'The VPN server the homelab {server} stopped answering.',
+            'What it means: nothing new downloads and searches fail. Nothing leaks. Watching still works.',
+            'What to do: ' + helped('the VPN server died'),
+            'Why: the VPN company took that server away. The homelab cannot pick another one by itself: '
+            'it needs a new settings file for another server (docs/07-qbittorrent-vpn.md).',
+        ]), 'high', 'warning')
+    if kind == 'gave_up':
+        return (f'Downloads are still broken after {tries} repair tries', '\n\n'.join([
+            f'The homelab restarted the VPN {tries} times in a day and downloading still does not work.',
+            quiet,
+            'What to do: ' + helped('downloads are still broken'),
+            f'Why: {why}.',
+        ]), 'high', 'warning')
+    if kind == 'repaired':
+        return ('Downloads fixed themselves',
+                'The VPN had a problem and the homelab restarted it. It works again. Nothing to do.'
+                f'\n\nWhat was wrong: {why}.', 'low', 'shield')
+    if kind == 'not_repaired':
+        return ('Downloads are not working', '\n\n'.join([
+            'The VPN has a problem and restarting it did not help. The homelab tries again later.',
+            quiet,
+            'What to do: nothing yet. You get another message if it gives up.',
+            f'Why: {why}.',
+        ]), 'default', 'warning')
+    raise ValueError(kind)
+
+
 def notify(title, body, priority='default', tags='shield'):
     topic, user, pw = env('NTFY_TOPIC'), env('NTFY_USER'), env('NTFY_PASSWORD')
     if not topic or DRY:
@@ -272,9 +324,7 @@ def main():
         log(f'LEAK: tunnel traffic leaves from the home address - stopping qbittorrent ({summary})')
         if not DRY:
             sh('docker', 'compose', '--project-directory', COMPOSE_DIR, 'stop', QBIT, timeout=120)
-        notify('VPN guard: qBittorrent stopped',
-               'Traffic inside the VPN tunnel left from your home address. qBittorrent is stopped; '
-               'start it again only after checking gluetun.', priority='urgent', tags='rotating_light')
+        notify(*words('leak'))
         return
 
     if FORCE:
@@ -317,12 +367,7 @@ def main():
         if DRY:
             return
         if not state.get('silent_notified'):
-            notify('VPN guard: the VPN server stopped answering',
-                   f"Proton server {facts.get('endpoint') or '(see VPN_ENDPOINT_IP)'} takes no traffic. "
-                   'Downloads and indexer searches are paused; nothing leaks. Restarting will not help: '
-                   'download a new WireGuard config for another server (NAT-PMP on) and run '
-                   'scripts/vpn-swap-config.sh with it. See docs/07-qbittorrent-vpn.md.',
-                   priority='high', tags='warning')
+            notify(*words('silent', endpoint=facts.get('endpoint') or ''))
             state['silent_notified'] = True
         save_state(state)
         return
@@ -344,9 +389,7 @@ def main():
     if now - last < COOLDOWN_S or len(state['repairs']) >= MAX_REPAIRS:
         log(f'not repairing (cooldown or daily limit): {", ".join(problems)} ({summary})')
         if len(state['repairs']) >= MAX_REPAIRS and not state.get('gave_up_notified'):
-            notify('VPN guard: giving up for today',
-                   f'{MAX_REPAIRS} repairs in 24 hours and still: {", ".join(problems)}. Needs a look.',
-                   priority='high', tags='warning')
+            notify(*words('gave_up', tries=MAX_REPAIRS, problems=problems))
             state['gave_up_notified'] = True
         save_state(state)
         return
@@ -361,9 +404,8 @@ def main():
     facts, after = check()
     result = 'ok' if not after else 'still: ' + ', '.join(after)
     log(f"repaired {', '.join(problems)}: {'; '.join(steps)} -> {result}")
-    notify('VPN guard: tunnel repaired' if not after else 'VPN guard: repair did not fix it',
-           f"Found: {', '.join(problems)}.\nDid: {'; '.join(steps)}.\nNow: {result}.",
-           priority='default' if not after else 'high', tags='shield' if not after else 'warning')
+    # What was done and what it led to is in the log line above.
+    notify(*(words('repaired', problems=problems) if not after else words('not_repaired', problems=after)))
     state['strikes'] = 0 if not after else state['strikes']
     if not after:
         state.pop('gave_up_notified', None)
