@@ -186,3 +186,179 @@ test('back to normal', () => {
   assert.equal(two.title, 'Back to normal: everything answers again');
   assert.equal(two.body, 'Jellyfin and Prowlarr answered again after 40 minutes. Nothing to do.');
 });
+
+/* --------------------------------------------- remembering, waiting, grouping */
+
+import { note, due, normalise } from '../kuma.mjs';
+
+const DAY = 24 * HOUR;
+const OPTS = { holdMs: 15 * MIN, remindMs: DAY, forgetMs: 7 * DAY, help: HELP };
+const beat = (monitor, status, msg = 'connect ENETUNREACH 192.168.1.10:8096') =>
+  ({ monitor: { ...monitor }, heartbeat: { monitorID: monitor.id, status, msg }, msg: `[${monitor.name}] ${msg}` });
+const DOWN = 0;
+const UP = 1;
+
+/** Plays events and ticks against one state; times are minutes after NOW. */
+function story() {
+  let state = normalise(null);
+  const said = [];
+  return {
+    said,
+    get state() { return state; },
+    kuma(minute, monitor, status, msg) {
+      const out = note(state, beat(monitor, status, msg), NOW + minute * MIN);
+      state = out.state;
+      return out;
+    },
+    tick(minute) {
+      const out = due(state, NOW + minute * MIN, OPTS);
+      state = out.state;
+      said.push(...out.messages.map((m) => m.title));
+      return out.messages;
+    },
+  };
+}
+
+test('nothing is said until it has been down for the whole wait', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  assert.deepEqual(s.tick(14), []);
+  const [m] = s.tick(15);
+  assert.equal(m.title, 'Jellyfin is down');
+  assert.match(m.body, /^Jellyfin has not answered for 15 minutes\./);
+  assert.deepEqual(s.tick(16), []);
+});
+
+test('a blip is never mentioned, however often it happens', () => {
+  const s = story();
+  for (let round = 0; round < 6; round++) {
+    const t = round * 10;
+    s.kuma(t, JELLYFIN, DOWN);
+    s.tick(t + 4);
+    s.kuma(t + 5, JELLYFIN, UP);
+    s.tick(t + 6);
+  }
+  s.tick(120);
+  assert.deepEqual(s.said, []);
+  assert.deepEqual(s.state, normalise(null));
+});
+
+test('seven that fail together are one message', () => {
+  const s = story();
+  [SONARR, RADARR, JELLYFIN, BAZARR, NEXTCLOUD, PORTAINER, PROXY].forEach((m) => s.kuma(0, m, DOWN));
+  s.tick(15);
+  assert.deepEqual(s.said, ['7 things on the homelab are down']);
+});
+
+test("Kuma repeating itself does not restart the wait", () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.kuma(10, JELLYFIN, DOWN);
+  assert.equal(s.state.down[JELLYFIN.id].since, NOW);
+  assert.equal(s.state.down[JELLYFIN.id].seen, NOW + 10 * MIN);
+  s.tick(15);
+  assert.deepEqual(s.said, ['Jellyfin is down']);
+});
+
+test('what joins later gets its own message, naming what is still down', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.tick(15);
+  s.kuma(60, PROWLARR, DOWN);
+  assert.deepEqual(s.tick(74), []);
+  const [m] = s.tick(75);
+  assert.equal(m.title, 'Prowlarr is down');
+  assert.ok(m.body.endsWith('\n\nStill down from before: Jellyfin.'));
+});
+
+test('back to normal waits for the last one', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.kuma(0, PROWLARR, DOWN);
+  s.tick(15);
+  s.kuma(30, PROWLARR, UP);
+  assert.deepEqual(s.tick(31), []);
+  s.kuma(45, JELLYFIN, UP);
+  const [m] = s.tick(46);
+  assert.equal(m.title, 'Back to normal: everything answers again');
+  assert.equal(m.body, 'Jellyfin and Prowlarr answered again after 46 minutes. Nothing to do.');
+  assert.deepEqual(s.tick(47), []);
+  assert.deepEqual(s.state, normalise(null));
+});
+
+test('one reminder a day while it lasts', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.tick(15);
+  assert.deepEqual(s.tick(15 + 23 * 60), []);
+  assert.equal(s.tick(15 + 24 * 60)[0].title, 'Still down: Jellyfin');
+  assert.deepEqual(s.tick(15 + 25 * 60), []);
+  assert.equal(s.tick(15 + 48 * 60)[0].title, 'Still down: Jellyfin');
+});
+
+test('"up" for something never reported changes nothing', () => {
+  const s = story();
+  const before = JSON.stringify(s.state);
+  assert.equal(s.kuma(0, JELLYFIN, UP).passthrough, null);
+  s.tick(1);
+  assert.equal(JSON.stringify(s.state), before);
+  assert.deepEqual(s.said, []);
+});
+
+test('pending and maintenance are not down', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, 2);
+  s.kuma(1, JELLYFIN, 3);
+  s.tick(30);
+  assert.deepEqual(s.said, []);
+});
+
+test('a monitor Kuma stopped talking about is let go, and the rest can close', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.kuma(0, PROWLARR, DOWN);
+  s.tick(15);
+  // Kuma keeps repeating Prowlarr (resend) but Jellyfin's monitor was deleted.
+  for (let day = 1; day <= 7; day++) s.kuma(day * 24 * 60, PROWLARR, DOWN);
+  const week = 7 * 24 * 60;
+  s.tick(week + 1);
+  assert.equal(s.state.down[JELLYFIN.id], undefined);
+  s.kuma(week + 2, PROWLARR, UP);
+  const [m] = s.tick(week + 3);
+  assert.equal(m.title, 'Back to normal: Prowlarr');
+});
+
+test('something that flaps after it was reported is not counted twice', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.kuma(0, PROWLARR, DOWN);
+  s.tick(15);
+  s.kuma(20, PROWLARR, UP);
+  s.kuma(25, PROWLARR, DOWN);
+  s.kuma(30, PROWLARR, UP);
+  s.kuma(40, JELLYFIN, UP);
+  const [m] = s.tick(41);
+  assert.equal(m.body, 'Jellyfin and Prowlarr answered again after 41 minutes. Nothing to do.');
+});
+
+test("what Kuma says without a monitor", () => {
+  const empty = normalise(null);
+  const cert = note(empty, { monitor: null, heartbeat: null, msg: '[x][https://a.tld] server certificate a.tld will be expired in 21 days' }, NOW);
+  assert.equal(cert.passthrough, null);
+  const probe = note(empty, { monitor: null, heartbeat: null, msg: 'ntfy (phone) Testing' }, NOW);
+  assert.deepEqual(probe.passthrough, { title: 'Uptime Kuma', body: 'ntfy (phone) Testing' });
+  assert.deepEqual(probe.state, empty);
+  assert.equal(note(empty, {}, NOW).passthrough, null);
+  assert.equal(note(empty, null, NOW).passthrough, null);
+});
+
+test('a state file that is not one starts empty', () => {
+  const empty = { down: {}, recovered: [], reminded: null };
+  for (const junk of [null, [], 'x', { down: 5 }, { down: { 7: 'x' } }, { down: { 7: { monitor: {}, since: 'then' } } }]) {
+    assert.deepEqual(normalise(junk), empty);
+  }
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.tick(15);
+  assert.deepEqual(normalise(JSON.parse(JSON.stringify(s.state))), s.state);
+});

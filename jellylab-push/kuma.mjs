@@ -217,3 +217,140 @@ export function backMessage(items, { now }) {
     tags: 'green_circle',
   };
 }
+
+/* ------------------------------------------- remembering, waiting, grouping */
+
+/*
+ * The state, small enough to read in the file it is kept in:
+ *
+ *   down       what Kuma says is down now, by monitor id:
+ *              { monitor, since, why, told, seen }
+ *              since  when it went down (the first time Kuma said so)
+ *              told   when a message about it went out, or null if not yet
+ *              seen   the last time Kuma mentioned it as down
+ *   recovered  reported, and answering again, while others of the same
+ *              event are still down; they wait here for "Back to normal"
+ *   reminded   when the last message about the open event went out
+ *
+ * Times are epoch milliseconds. Nothing here reads a clock or sends
+ * anything: note() and due() take the time and return what follows from it.
+ */
+
+const empty = () => ({ down: {}, recovered: [], reminded: null });
+
+const isEntry = (e) => e && typeof e === 'object' && e.monitor && typeof e.monitor === 'object'
+  && Number.isFinite(e.since);
+
+/** Whatever was read from disk, as a state. Anything unrecognisable is dropped. */
+export function normalise(doc) {
+  const state = empty();
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return state;
+  if (doc.down && typeof doc.down === 'object' && !Array.isArray(doc.down)) {
+    for (const [id, e] of Object.entries(doc.down)) {
+      if (isEntry(e)) state.down[id] = entry(e);
+    }
+  }
+  if (Array.isArray(doc.recovered)) state.recovered = doc.recovered.filter(isEntry).map(entry);
+  if (Number.isFinite(doc.reminded)) state.reminded = doc.reminded;
+  return state;
+}
+
+function entry(e) {
+  return {
+    monitor: slim(e.monitor),
+    since: e.since,
+    why: typeof e.why === 'string' ? e.why : '',
+    told: Number.isFinite(e.told) ? e.told : null,
+    seen: Number.isFinite(e.seen) ? e.seen : e.since,
+  };
+}
+
+// Only what service() and a human reading the state file need.
+const slim = (m) => ({
+  id: m.id ?? null, name: m.name ?? null, type: m.type ?? null,
+  url: m.url ?? null, hostname: m.hostname ?? null, port: m.port ?? null,
+});
+
+const DOWN = 0;
+const UP = 1;
+
+/**
+ * Take in one thing Kuma said: { heartbeat, monitor, msg }.
+ *
+ * Returns the new state and, for the rare message that is not about a
+ * monitor, what to pass on as it is. Kuma's certificate countdown is one of
+ * those and is dropped: scripts/cert-guard.py reports a certificate that
+ * will not renew, with a date and a reason, and Kuma's "will be expired in 21
+ * days" said neither.
+ */
+export function note(state, payload, now) {
+  const { monitor, heartbeat, msg } = payload ?? {};
+  if (!monitor) {
+    const text = typeof msg === 'string' ? msg.trim() : '';
+    const passthrough = text && !/will be expired in/i.test(text) ? { title: 'Uptime Kuma', body: text } : null;
+    return { state, passthrough };
+  }
+  const id = String(monitor.id ?? heartbeat?.monitorID ?? monitor.name);
+  const next = structuredClone(state);
+
+  if (heartbeat?.status === DOWN) {
+    const waiting = next.recovered.findIndex((e) => String(e.monitor.id ?? e.monitor.name) === id);
+    if (next.down[id]) {
+      next.down[id].seen = now;
+    } else if (waiting >= 0) {
+      // Reported, came back, and is gone again before the event closed: it
+      // is the same outage, not a new one.
+      const [back] = next.recovered.splice(waiting, 1);
+      next.down[id] = { ...back, seen: now };
+    } else {
+      next.down[id] = { monitor: slim(monitor), since: now, why: String(heartbeat.msg ?? msg ?? ''), told: null, seen: now };
+    }
+  } else if (heartbeat?.status === UP && next.down[id]) {
+    if (next.down[id].told) next.recovered.push(next.down[id]);
+    delete next.down[id];
+  } else {
+    return { state, passthrough: null };
+  }
+  return { state: next, passthrough: null };
+}
+
+const asItem = (e) => ({ id: e.monitor.id, service: service(e.monitor), since: e.since, why: e.why });
+
+/**
+ * What has to be said at this moment, and the state once it has been said.
+ *
+ * The caller keeps the returned state only if the messages really went out;
+ * otherwise it keeps the old one and the same messages come up again.
+ */
+export function due(state, now, { holdMs, remindMs, forgetMs, help }) {
+  const next = structuredClone(state);
+  const messages = [];
+
+  // Kuma repeats "down" while a monitor is down. One it has stopped
+  // mentioning was deleted or paused there and will never come "up".
+  for (const [id, e] of Object.entries(next.down)) {
+    if (now - e.seen >= forgetMs) delete next.down[id];
+  }
+
+  const entries = Object.values(next.down);
+  const fresh = entries.filter((e) => !e.told && now - e.since >= holdMs);
+  const open = entries.filter((e) => e.told);
+
+  if (fresh.length) {
+    messages.push(downMessage(fresh.map(asItem), {
+      now, help, stillDownBefore: inOrder(open.map(asItem)).map((i) => i.service.name),
+    }));
+    for (const e of fresh) e.told = now;
+    next.reminded = now;
+  } else if (open.length && next.reminded !== null && now - next.reminded >= remindMs) {
+    messages.push(stillMessage(open.map(asItem), { now, help }));
+    next.reminded = now;
+  }
+
+  if (!Object.values(next.down).some((e) => e.told)) {
+    if (next.recovered.length) messages.push(backMessage(next.recovered.map(asItem), { now }));
+    next.recovered = [];
+    next.reminded = null;
+  }
+  return { state: next, messages };
+}
