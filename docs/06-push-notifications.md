@@ -133,16 +133,68 @@ Empty means every notification it sends has a dead link in it.
 ## Uptime Kuma alerts (same topic)
 
 Uptime Kuma shows red and green on its own page but alerts nobody until a
-notification exists. Settings → Notifications → **Setup Notification**:
+notification exists. Its own messages are not worth having, though: a "Down"
+and an "Up" for every blip, each worded like `Prowlarr Down` with the text
+`connect ENETUNREACH 192.168.1.10:9696`. One short network hiccup is fourteen
+of those, and the one alert that matters looks like all the others.
 
-- **Notification Type:** ntfy
-- **Server URL:** `http://ntfy`. Kuma is on the same Docker network, so the
-  container name works and nothing leaves the host
-- **Topic:** your `NTFY_TOPIC`
-- **Priority:** 4. Kuma raises *down* alerts one step on its own
-- **Authentication:** none. The topic is write-only for anonymous clients
-  (Step 6.2), so no ntfy password ends up in Kuma's database
-- Tick **Default enabled** and **Apply on all existing monitors**, then **Test**
+So Kuma only reports, and `jellylab-push` (`kuma.mjs`) decides what reaches
+the phone, the way it already does for Radarr and Sonarr.
+Settings → Notifications → **Setup Notification**:
+
+- **Notification Type:** Webhook
+- **Friendly Name:** anything, e.g. `homelab alerts`
+- **Post URL:** `http://jellylab-push:8099/notify/kuma`. Kuma is on the same
+  Docker network, so the container name works and nothing leaves the host
+- **Request Body:** Preset - `application/json`
+- Tick **Default enabled** and **Apply on all existing monitors**, then
+  **Test**: a message titled `Uptime Kuma` arrives
+
+On each monitor, set **Resend Notification if Down X times consecutively**
+to 10. Kuma then keeps saying "still down", which is how a monitor you later
+delete or pause is told apart from one that is really still down.
+
+What arrives:
+
+```
+Jellyfin is down
+
+Jellyfin has not answered for 15 minutes.
+
+What it means: nobody can watch films or series.
+
+What to do: nothing yet, it often comes back by itself. Still down in an
+hour? Then look up "Jellyfin is down" in docs/06-push-notifications.md
+
+Why: it does not answer at all (stopped, restarting, or the network is down).
+```
+
+- **Nothing for 15 minutes** (`KUMA_HOLD_MS`). Back sooner, and you never hear
+  of it.
+- **One message for everything that is down together**, with the likely shared
+  cause when it is three or more.
+- **Loud only when people notice:** Jellyfin, a public name, DNS at home, the
+  content-filter check. Helpers in the background (Sonarr, Prowlarr, Bazarr…)
+  arrive at normal priority.
+- **One reminder a day** while it lasts (`KUMA_REMIND_MS`), and one
+  `Back to normal: Jellyfin` when everything that was reported answers again.
+- Services are recognised by container name or published port, so it does not
+  matter what you call a monitor. A monitor of something else is reported
+  under its own name.
+- Kuma's own certificate countdown is dropped: cert-guard
+  ([Phase 10](10-public-relay.md#a-certificate-cannot-renew)) reports a
+  certificate that will not renew, with the date and the reason.
+
+`ALERT_HELP` in `.env` replaces the "What to do" sentence with your own, for
+whoever reads the message in your household; `{say}` in it becomes what the
+alert is called. The default points at
+[When an alert comes](#when-an-alert-comes) below.
+
+**One monitor keeps Kuma's own wording.** The translator cannot report its own
+death. Add a second notification of type **ntfy** (Server URL `http://ntfy`,
+your `NTFY_TOPIC`, priority 4, no authentication: the topic is write-only for
+anonymous clients, Step 6.2), leave **Default enabled** off, and switch it on
+for the `jellylab-push` monitor only. On that monitor, switch the webhook off.
 
 ### What is worth a monitor, and what a monitor cannot tell you
 
@@ -164,10 +216,9 @@ returns something meaningful: a process can answer 200 while being useless, and
 `"ok":true` is the difference between "listening" and "working".
 
 Set **Retries** to 2 on every HTTP monitor (Kuma's default is 0). With 0, one
-failed check is an alert, and Bazarr alone sent 17 down/up pairs in a day for
-blips that lasted a minute. With 2, a service has to fail three checks in a row
-(about three minutes) before you hear about it, which still catches every real
-outage.
+failed check turns the status page red and starts the 15 minutes; with 2, a
+service has to fail three checks in a row first, and the page stays honest
+about blips too.
 
 > **The blind spot:** these alerts travel through ntfy. If ntfy itself dies, the
 > alarm about ntfy cannot reach you — a monitor on it turns the status page red
@@ -205,9 +256,11 @@ removes that requirement.
 | Fake download removed | torrent guard ([Phase 9](09-torrent-guard.md)) | `Fake download removed: a show S4E10` |
 | Request approved / declined / failed | Seerr | request title |
 | Request still not here | jellylab-push (`stale.mjs`) | `Still not here after 18 days: a film (2015)` with why |
+| Something is down for 15 minutes | Uptime Kuma, worded by jellylab-push (`kuma.mjs`) | `Jellyfin is down` with what it means, what to do and why |
+| It answers again | same | `Back to normal: Jellyfin` |
 | Certificate cannot renew | cert-guard ([Phase 10](10-public-relay.md#a-certificate-cannot-renew)) | `Action needed: website certificate cannot renew` with the date, what happens, what to do and why |
 
-The last one is sent once per request, when a title has been downloadable for
+"Still not here" is sent once per request, when a title has been downloadable for
 14 days (`STALE_DAYS`) and still has not arrived: counted from the later of the
 request and the release (digital or disc for a film, the oldest missing
 episode's air date for a series), so a film still in cinemas is never "late".
@@ -217,6 +270,33 @@ reason comes from the background release check: no copy at all, only worse
 qualities, copies nobody shares, a download stuck at 0%, or good copies that
 simply were never grabbed (a search fixes that one). `GET /stale` on port 8099
 shows the list and the wording without sending anything.
+
+### When an alert comes
+
+Alerts that need you say which words to look up here.
+
+**"… is down"** (one service). It has been 15 minutes, so a restart of its own
+did not fix it.
+
+1. Open Uptime Kuma or Portainer: is the container running, restarting over
+   and over, or stopped?
+2. `docker compose logs --tail 50 <service>` shows why it stops.
+3. `docker compose up -d <service>` starts it again. A full disk
+   (`df -h`) is the usual reason a healthy service suddenly will not start.
+
+**"several things are down"**. Things that stop in the same minute share a
+cause; do not chase them one by one.
+
+1. Can you reach the homelab at all (its address in a browser, or `ssh`)? If
+   not: power, the network cable, the router.
+2. If you can: `docker ps` and `uptime`. Everything restarting means the
+   machine rebooted or Docker did; give it ten minutes.
+3. Only the monitors that use the homelab's own address fail, while the ones
+   by container name are fine: the machine's network dropped for a while. It
+   usually returns by itself; a cable or switch port if it keeps happening.
+
+**"certificate renewal is failing"**: see
+[A certificate cannot renew](10-public-relay.md#a-certificate-cannot-renew).
 
 **Subtitles ready on import.** The same import event also has jellylab-push
 (`subtitles.mjs`) ask Jellyfin for the new file's subtitles a minute later.

@@ -342,7 +342,7 @@ The homelab tried to renew it by itself and failed.
 If nothing is done: from 13 March everyone gets a "not secure" error and the
 apps stop connecting.
 
-What to do: see "A certificate cannot renew" in docs/10-public-relay.md
+What to do: look up "certificate renewal is failing" in docs/06-push-notifications.md
 
 Why it failed: Let's Encrypt could not reach the site.
 ```
@@ -357,8 +357,9 @@ crontab -e
 
 It sends through the ntfy of [Phase 6](06-push-notifications.md) and finds the
 stack the way vpn-guard does (`HOMELAB_DIR`, `HOMELAB_STATE_DIR`).
-`CERT_GUARD_HELP` in `.env` replaces the "What to do" sentence with your own,
-for whoever reads the message in your household.
+`ALERT_HELP` in `.env` replaces the "What to do" sentence with your own, for
+whoever reads the message in your household (shared with the other alerts,
+see [Phase 6](06-push-notifications.md#uptime-kuma-alerts-same-topic)).
 
 When the message comes, check in this order:
 
