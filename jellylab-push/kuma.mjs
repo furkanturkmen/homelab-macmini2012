@@ -1,0 +1,219 @@
+/**
+ * Uptime Kuma's alerts, said so that they mean something.
+ *
+ * Kuma used to post to ntfy itself. In sixty days that was about two hundred
+ * messages, a "Down" and an "Up" for each of about a hundred events, worded
+ * like `Prowlarr Down [Uptime-Kuma]` with the text `connect ENETUNREACH
+ * 192.168.1.10:9696`. Most were blips: one short network hiccup made seven
+ * services report down in the same minute and up again three minutes later,
+ * fourteen messages about nothing anyone could do anything about. The few
+ * that mattered looked exactly like the rest, so none of them were read.
+ *
+ * Kuma's wording cannot be changed inside Kuma. So Kuma hands every change
+ * here instead (a Webhook notification, POST /notify/kuma), the way Sonarr
+ * and Radarr hand theirs to notify.mjs, and this decides what to say:
+ *
+ * - Nothing, for a while. A service has to stay down for HOLD_MS before
+ *   anyone hears of it. Back sooner, and it never happened.
+ * - One message for everything that is down together, not one each.
+ * - What it means for the people in the house ("nobody can watch films or
+ *   series"), what to do, and why, in that order. A helper in the background
+ *   arrives quietly; something people notice arrives loudly.
+ * - One reminder a day while it lasts, and one "Back to normal" when all of
+ *   it is over.
+ *
+ * Services are recognised by what the stack itself fixes - a container name
+ * or a published port - never by the name someone typed for a monitor.
+ */
+import { isIP } from 'node:net';
+
+const HELP_DEFAULT = 'look up "{say}" in docs/06-push-notifications.md';
+
+/* ------------------------------------------------------------ the services */
+
+const on = (hosts, ports) => (m, at) => hosts.includes(at.host) || ports.includes(at.port);
+
+// First match wins, so the particular comes before the general: the filter
+// canary before the request app it lives in, a public name before the
+// service behind it.
+const SERVICES = [
+  { key: 'public',
+    match: (m, at) => at.https && at.host.includes('.') && !isIP(at.host),
+    name: (m, at) => at.host, means: 'people outside the house cannot reach it.', loud: true },
+  { key: 'backup', match: (m) => m.type === 'push',
+    name: 'The nightly backup', means: 'the copy of your data outside the house is getting older. Nothing is lost at home.', loud: false },
+  { key: 'jellyfin', match: on(['jellyfin'], [8096]),
+    name: 'Jellyfin', means: 'nobody can watch films or series.', loud: true },
+  { key: 'dns', match: (m, at) => m.type === 'dns' && at.port === 53,
+    name: 'Pi-hole', means: 'websites may not open on devices at home.', loud: true },
+  { key: 'dns-upstream', match: (m, at) => m.type === 'dns' && at.port === 5053,
+    name: "Pi-hole's protected line to the internet", means: 'websites may not open on devices at home.', loud: true },
+  { key: 'filter-canary', match: (m, at) => at.path.endsWith('/__guard/canary'),
+    name: 'The content filter check', means: 'titles that should be hidden may be visible in the request app.', loud: true },
+  { key: 'seerr', match: on(['jellyseerr', 'seerr-guard'], [5055]),
+    name: 'The request app', means: 'nobody can request films or series.', loud: false },
+  { key: 'nextcloud', match: on(['nextcloud'], [8081]),
+    name: 'Nextcloud', means: 'files and photos in Nextcloud cannot be reached.', loud: false },
+  { key: 'proxy', match: on(['npm'], [81]),
+    name: 'The proxy', means: "the homelab's own web addresses may not open.", loud: false },
+  { key: 'sonarr', match: on(['sonarr'], [8989]),
+    name: 'Sonarr', means: 'new episodes are not picked up. Watching still works.', loud: false },
+  { key: 'radarr', match: on(['radarr'], [7878]),
+    name: 'Radarr', means: 'new films are not picked up. Watching still works.', loud: false },
+  { key: 'prowlarr', match: on(['prowlarr'], [9696]),
+    name: 'Prowlarr', means: 'new downloads cannot be found. Watching still works.', loud: false },
+  { key: 'flaresolverr', match: on(['flaresolverr'], [8191]),
+    name: 'FlareSolverr', means: 'some download sites cannot be searched. Watching still works.', loud: false },
+  { key: 'bazarr', match: on(['bazarr'], [6767]),
+    name: 'Bazarr', means: 'new subtitles are not fetched. Watching still works.', loud: false },
+  { key: 'qbittorrent', match: on(['qbittorrent', 'gluetun'], [8083]),
+    name: 'qBittorrent', means: 'nothing downloads. Watching still works.', loud: false },
+  { key: 'pihole-page', match: on([], [8080]),
+    name: "Pi-hole's settings page", means: 'only the settings page. Internet at home still works.', loud: false },
+  { key: 'portainer', match: on(['portainer'], [9000]),
+    name: 'Portainer', means: 'only the container control page. Nothing else is affected.', loud: false },
+];
+
+/** Where a monitor points: host, port, path, and whether it is https. */
+function address(monitor) {
+  let url = null;
+  try {
+    url = new URL(monitor.url);
+  } catch {
+    // A push monitor's url is "https://", a DNS monitor has none.
+  }
+  return {
+    host: (url?.hostname || '').toLowerCase(),
+    port: Number(url?.port) || Number(monitor.port) || null,
+    path: url?.pathname || '',
+    https: url?.protocol === 'https:',
+  };
+}
+
+/** Which service a Kuma monitor watches, and what its absence means. */
+export function service(monitor = {}) {
+  const at = address(monitor);
+  const found = SERVICES.find((s) => s.match(monitor, at));
+  if (!found) {
+    return { key: 'other', name: monitor.name || 'A monitor without a name', means: 'it does not answer.', loud: false };
+  }
+  const name = typeof found.name === 'function' ? found.name(monitor, at) : found.name;
+  return { key: found.key, name, means: found.means, loud: found.loud };
+}
+
+/* -------------------------------------------------------------- the wording */
+
+const REASONS = [
+  [['certificate has expired'], 'its security certificate has run out.'],
+  [['no heartbeat'], 'it did not report in when it should have.'],
+  [['enetunreach', 'ehostunreach', 'econnrefused', 'enotfound', 'eai_again'],
+    'it does not answer at all (stopped, restarting, or the network is down).'],
+  [['timeout', 'etimedout'], 'it is too slow to answer.'],
+  [['keyword'], 'it answers, but not with what it should.'],
+  [['status code 5'], 'it answers with an error.'],
+];
+
+/** Kuma's own reason, in words for someone who does not run servers. */
+export function reason(msg) {
+  const text = String(msg ?? '').trim();
+  if (!text) return 'Uptime Kuma did not say.';
+  const low = text.toLowerCase();
+  const known = REASONS.find(([needles]) => needles.some((n) => low.includes(n)));
+  return known ? known[1] : text.slice(0, 200);
+}
+
+const count = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+
+/** "15 minutes", "2 hours", "1 day": whole units, never zero. */
+export function howLong(ms) {
+  const minutes = Math.max(1, Math.floor(ms / 60000));
+  if (minutes < 60) return count(minutes, 'minute');
+  if (minutes < 24 * 60) return count(Math.floor(minutes / 60), 'hour');
+  return count(Math.floor(minutes / (24 * 60)), 'day');
+}
+
+const joinNames = (names) => (names.length < 2
+  ? names.join('')
+  : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+
+/** The "what to do" sentence of the household, told what this alert is called. */
+export function helpLine(say, template = process.env.ALERT_HELP || HELP_DEFAULT) {
+  return template.replaceAll('{say}', say);
+}
+
+// What people notice first, then by name, so the same event always reads the same.
+const inOrder = (items) => [...items].sort((a, b) =>
+  Number(b.service.loud) - Number(a.service.loud) || a.service.name.localeCompare(b.service.name));
+
+const longest = (items, now) => howLong(now - Math.min(...items.map((i) => i.since)));
+
+const sayFor = (items) => (items.length === 1 ? `${items[0].service.name} is down` : 'several things are down');
+
+function meaning(items) {
+  if (items.length === 1) return `What it means: ${items[0].service.means}`;
+  const loud = items.filter((i) => i.service.loud);
+  const quiet = items.filter((i) => !i.service.loud);
+  if (!loud.length) return 'What it means: only helpers in the background. Watching still works.';
+  const lines = ['What it means:', ...loud.map((i) => `- ${i.service.name}: ${i.service.means}`)];
+  if (quiet.length === 1) lines.push(`${quiet[0].service.name} is a helper in the background; watching still works.`);
+  if (quiet.length > 1) lines.push('The others are helpers in the background; watching still works.');
+  return lines.join('\n');
+}
+
+const loudness = (items) => (items.some((i) => i.service.loud) ? 'high' : 'default');
+
+/** Something has been down long enough to say so. items: [{ service, since, why }]. */
+export function downMessage(items, { now, help, stillDownBefore = [] }) {
+  const list = inOrder(items);
+  const one = list.length === 1;
+  const then = helpLine(sayFor(list), help);
+  const parts = one
+    ? [
+      `${list[0].service.name} has not answered for ${longest(list, now)}.`,
+      meaning(list),
+      `What to do: nothing yet, it often comes back by itself. Still down in an hour? Then ${then}`,
+      `Why: ${reason(list[0].why)}`,
+    ]
+    : [
+      `Not answering for ${longest(list, now)}: ${joinNames(list.map((i) => i.service.name))}.`,
+      meaning(list),
+      `What to do: nothing yet, they often come back by themselves. Still down in an hour? Then ${then}`,
+      list.length === 2
+        ? ['Why:', ...list.map((i) => `- ${i.service.name}: ${reason(i.why)}`)].join('\n')
+        : "Why: they stopped at the same moment, so the cause is probably shared: the homelab's network, or the homelab itself.",
+    ];
+  if (stillDownBefore.length) parts.push(`Still down from before: ${joinNames(stillDownBefore)}.`);
+  return {
+    title: one ? `${list[0].service.name} is down` : `${list.length} things on the homelab are down`,
+    body: parts.join('\n\n'),
+    priority: loudness(list),
+    tags: 'red_circle',
+  };
+}
+
+/** The daily reminder while it lasts. */
+export function stillMessage(items, { now, help }) {
+  const list = inOrder(items);
+  return {
+    title: `Still down: ${joinNames(list.map((i) => i.service.name))}`,
+    body: [
+      `Down for ${longest(list, now)} now.`,
+      meaning(list),
+      `What to do: ${helpLine(sayFor(list), help)}`,
+    ].join('\n\n'),
+    priority: loudness(list),
+    tags: 'red_circle',
+  };
+}
+
+/** Everything that was reported answers again. */
+export function backMessage(items, { now }) {
+  const list = inOrder(items);
+  const names = joinNames(list.map((i) => i.service.name));
+  return {
+    title: list.length === 1 ? `Back to normal: ${names}` : 'Back to normal: everything answers again',
+    body: `${names} answered again after ${longest(list, now)}. Nothing to do.`,
+    priority: 'default',
+    tags: 'green_circle',
+  };
+}
