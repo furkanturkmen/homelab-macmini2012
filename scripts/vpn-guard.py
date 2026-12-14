@@ -122,7 +122,12 @@ def env(name):
         with open(ENV_FILE) as f:
             for line in f:
                 if line.startswith(f'{name}='):
-                    return line.split('=', 1)[1].strip().strip('"\'')
+                    value = line.split('=', 1)[1].strip()
+                    # Only a pair around the whole value is wrapping; a quote
+                    # at one end belongs to the value.
+                    if len(value) > 1 and value[0] == value[-1] and value[0] in '"\'':
+                        value = value[1:-1]
+                    return value
     except OSError:
         pass
     return ''

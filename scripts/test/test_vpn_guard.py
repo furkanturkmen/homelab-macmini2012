@@ -72,5 +72,25 @@ class Words(unittest.TestCase):
         self.assertIn('What to do: look up "downloads are still broken" in docs/06-push-notifications.md', body)
 
 
+class Env(unittest.TestCase):
+    def read(self, text):
+        import tempfile
+        with tempfile.NamedTemporaryFile('w', suffix='.env', delete=False) as f:
+            f.write(text + '\n')
+        old, vg.ENV_FILE = vg.ENV_FILE, f.name
+        try:
+            return vg.env('ALERT_HELP')
+        finally:
+            vg.ENV_FILE = old
+            os.unlink(f.name)
+
+    def test_a_quote_that_belongs_to_the_sentence_stays(self):
+        self.assertEqual(self.read('ALERT_HELP=open the manual and find "{say}"'), 'open the manual and find "{say}"')
+
+    def test_quotes_around_the_whole_value_go(self):
+        self.assertEqual(self.read('ALERT_HELP="call Sam"'), 'call Sam')
+        self.assertEqual(self.read("ALERT_HELP='call Sam'"), 'call Sam')
+
+
 if __name__ == '__main__':
     unittest.main()
