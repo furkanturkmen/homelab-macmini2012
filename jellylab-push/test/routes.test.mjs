@@ -189,3 +189,30 @@ test('the public path prefix is understood', async () => {
   assert.equal((await fetch(`${base}/jellylab-push/cancel`, { method: 'POST', headers: { ...RELAYED, 'x-emby-token': GOOD } })).status, 403);
   assert.equal((await fetch(`${base}/jellylab-pushy/health`)).status, 404);
 });
+
+/* Uptime Kuma hands its alerts in here (kuma.mjs). */
+const kumaPost = (body, headers = {}) => fetch(`${base}/notify/kuma`, {
+  method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body,
+});
+const KUMA_DOWN = JSON.stringify({
+  monitor: { id: 4, name: 'Jellyfin', type: 'http', url: 'http://192.168.1.10:8096' },
+  heartbeat: { monitorID: 4, status: 0, msg: 'connect ECONNREFUSED 192.168.1.10:8096' },
+  msg: '[Jellyfin] [🔴 Down] connect ECONNREFUSED 192.168.1.10:8096',
+});
+
+test('Kuma on the docker network can report, and it is remembered', async () => {
+  const res = await kumaPost(KUMA_DOWN);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  const doc = JSON.parse(await readFile(join(dir, 'kuma-state.json'), 'utf8'));
+  assert.equal(doc.down['4'].monitor.name, 'Jellyfin');
+  assert.equal(doc.down['4'].told, null);
+});
+
+test('a relay visitor cannot put words on the phone through Kuma\'s door', async () => {
+  assert.equal((await kumaPost(KUMA_DOWN, RELAYED)).status, 403);
+});
+
+test('a Kuma report that is not JSON is refused', async () => {
+  assert.equal((await kumaPost('status=down')).status, 400);
+});

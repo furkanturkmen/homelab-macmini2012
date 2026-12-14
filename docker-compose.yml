@@ -703,6 +703,8 @@ services:
       NTFY_TOPIC: "${NTFY_TOPIC}"
       NTFY_USER: "${NTFY_USER}"
       NTFY_PASSWORD: "${NTFY_PASSWORD}"
+      # The household's own "What to do" sentence for alerts (kuma.mjs).
+      ALERT_HELP: "${ALERT_HELP:-}"
       DEVICES_FILE: "/data/devices.json"
       # Read-only use of the *arr queues, so /downloads can page through the
       # whole thing. The keys live in .env, which is gitignored - the app asks

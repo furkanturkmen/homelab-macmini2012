@@ -59,7 +59,10 @@ ENV_FILE = os.path.join(COMPOSE_DIR, '.env')
 STATE_FILE = os.path.join(STATE_DIR, '.cert-guard-state.json')
 NPM = 'npm'
 NTFY = 'http://localhost:8095'
-HELP_DEFAULT = 'see "A certificate cannot renew" in docs/10-public-relay.md'
+# The "What to do" sentence is the household's own (ALERT_HELP in .env, shared
+# with the other alerts); {say} in it becomes what this alert is called.
+HELP_DEFAULT = 'look up "{say}" in docs/06-push-notifications.md'
+SAY = 'certificate renewal is failing'
 
 # One block per certificate npm still renews: its name, when its file was
 # written, then what openssl says. It ends in true so that one unreadable
@@ -298,6 +301,10 @@ def env(name):
     return ''
 
 
+def help_text():
+    return (env('ALERT_HELP') or HELP_DEFAULT).replace('{say}', SAY)
+
+
 def in_npm(script):
     """Output of a shell script inside npm, or None when npm cannot be asked."""
     try:
@@ -387,7 +394,7 @@ def run(now, read_certs=read_certs, read_logs=read_logs, notify=notify,
     certs, fails = seen
     state = load_state()
     action, new_state = assess(certs, fails, state, now)
-    text = message(action, now, env('CERT_GUARD_HELP') or HELP_DEFAULT) if action else None
+    text = message(action, now, help_text()) if action else None
 
     if dry:
         for cert in certs:
@@ -412,7 +419,7 @@ def example(now, send):
     if seen is None:
         return
     action = {'kind': 'alert', 'certs': seen[0], 'why': 'Connection reset by peer'}
-    title, body, priority, tags = message(action, now, env('CERT_GUARD_HELP') or HELP_DEFAULT)
+    title, body, priority, tags = message(action, now, help_text())
     print(title, '', body, sep='\n')
     if send:
         print('\nsent' if notify(f'TEST - {title}', body, priority, tags) else '\nnot sent')

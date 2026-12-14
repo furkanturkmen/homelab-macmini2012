@@ -354,3 +354,79 @@ export function due(state, now, { holdMs, remindMs, forgetMs, help }) {
   }
   return { state: next, messages };
 }
+
+/* ------------------------------------------------------ sending and keeping */
+
+const MINUTE = 60 * 1000;
+
+/** The waits, from the environment; a missing or silly value is the default. */
+export function optionsFromEnv(env = process.env) {
+  const ms = (name, fallback) => (Number(env[name]) > 0 ? Number(env[name]) : fallback);
+  return {
+    holdMs: ms('KUMA_HOLD_MS', 15 * MINUTE),
+    remindMs: ms('KUMA_REMIND_MS', 24 * 60 * MINUTE),
+    forgetMs: ms('KUMA_FORGET_MS', 7 * 24 * 60 * MINUTE),
+    help: env.ALERT_HELP || undefined,
+  };
+}
+
+/**
+ * The part with a memory: takes what Kuma says, and on every tick sends what
+ * has become due.
+ *
+ * publish(message) answers true when the message really went out. read() and
+ * write(doc) keep the state somewhere that survives a restart, so a service
+ * that was down before one is not announced twice and is not forgotten.
+ */
+export function createKuma({ publish, read, write, now = Date.now, options = optionsFromEnv(), log = () => {} }) {
+  let state = null;
+  // One thing at a time: a report from Kuma and a tick both read and write
+  // the state, and neither may work from the other's stale copy.
+  let queue = Promise.resolve();
+  const inTurn = (work) => {
+    const run = queue.then(work);
+    queue = run.catch(() => {});
+    return run;
+  };
+
+  async function loaded() {
+    if (state) return state;
+    let doc;
+    try {
+      doc = await read();
+    } catch (err) {
+      log(`kuma: state unreadable, starting empty: ${err.message}`);
+    }
+    state = normalise(doc);
+    return state;
+  }
+
+  async function keep(next) {
+    if (JSON.stringify(next) === JSON.stringify(state)) return;
+    state = next;
+    await write(state);
+  }
+
+  return {
+    /** One report from Kuma. */
+    handle: (payload) => inTurn(async () => {
+      const out = note(await loaded(), payload, now());
+      await keep(out.state);
+      if (out.passthrough) await publish({ ...out.passthrough, tags: 'information_source', priority: 'default' });
+      else if (!payload?.monitor) log(`kuma: dropped "${String(payload?.msg ?? '').slice(0, 120)}"`);
+      return { ok: true };
+    }),
+
+    /** Send what is due. Anything ntfy did not take stays due. */
+    tick: () => inTurn(async () => {
+      const out = due(await loaded(), now(), options);
+      for (const message of out.messages) {
+        if (!(await publish(message))) {
+          log(`kuma: "${message.title}" not sent, trying again at the next tick`);
+          return;
+        }
+      }
+      await keep(out.state);
+    }),
+  };
+}

@@ -15,7 +15,7 @@ cg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cg)
 
 UTC = timezone.utc
-HELP = 'see "A certificate cannot renew" in docs/10-public-relay.md'
+HELP = 'look up "certificate renewal is failing" in docs/06-push-notifications.md'
 
 CERTS_TEXT = """== npm-1
 notBefore=Sep 14 22:59:58 2026 GMT
@@ -209,7 +209,7 @@ class Message(unittest.TestCase):
             '\n'
             'If nothing is done: from 13 March everyone gets a "not secure" error and the apps stop connecting.\n'
             '\n'
-            'What to do: see "A certificate cannot renew" in docs/10-public-relay.md\n'
+            'What to do: look up "certificate renewal is failing" in docs/06-push-notifications.md\n'
             '\n'
             "Why it failed: Let's Encrypt could not reach the site."))
         self.assertEqual((priority, tags), ('default', 'warning'))
@@ -382,16 +382,21 @@ class Env(unittest.TestCase):
             try:
                 with open(cg.ENV_FILE, 'w') as f:
                     f.write(f'OTHER=1\n{line}\n')
-                return cg.env('CERT_GUARD_HELP')
+                return cg.env('ALERT_HELP'), cg.help_text()
             finally:
                 cg.ENV_FILE = old
 
     def test_env_keeps_quotes_inside_a_value(self):
-        self.assertEqual(self.read('CERT_GUARD_HELP=say "renewal is failing"'), 'say "renewal is failing"')
+        self.assertEqual(self.read('ALERT_HELP=say "renewal is failing"')[0], 'say "renewal is failing"')
 
     def test_env_drops_quotes_around_a_value(self):
-        self.assertEqual(self.read('CERT_GUARD_HELP="call me"'), 'call me')
-        self.assertEqual(self.read("CERT_GUARD_HELP='call me'"), 'call me')
+        self.assertEqual(self.read('ALERT_HELP="call me"')[0], 'call me')
+        self.assertEqual(self.read("ALERT_HELP='call me'")[0], 'call me')
+
+    def test_help_sentence_is_told_what_this_alert_is_called(self):
+        self.assertEqual(self.read('ALERT_HELP=open the manual and find "{say}"')[1],
+                         'open the manual and find "certificate renewal is failing"')
+        self.assertEqual(self.read('SOMETHING_ELSE=1')[1], HELP)
 
 
 @unittest.skipUnless(shutil.which('sh') and shutil.which('openssl'), 'needs sh and openssl')

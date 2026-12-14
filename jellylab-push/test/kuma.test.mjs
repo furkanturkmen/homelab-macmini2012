@@ -362,3 +362,68 @@ test('a state file that is not one starts empty', () => {
   s.tick(15);
   assert.deepEqual(normalise(JSON.parse(JSON.stringify(s.state))), s.state);
 });
+
+/* ------------------------------------------------------- sending and keeping */
+
+import { createKuma } from '../kuma.mjs';
+
+/** A push service with a fake ntfy, a fake disk and a clock that is set by hand. */
+function service_(disk = { doc: undefined }) {
+  const box = { disk, sent: [], ok: true, at: NOW };
+  box.kuma = createKuma({
+    publish: async (m) => { box.sent.push(m.title); return box.ok; },
+    read: async () => box.disk.doc,
+    write: async (doc) => { box.disk.doc = JSON.parse(JSON.stringify(doc)); },
+    now: () => box.at,
+    options: OPTS,
+  });
+  return box;
+}
+
+test('a message ntfy did not take is sent again, once', async () => {
+  const s = service_();
+  await s.kuma.handle(beat(JELLYFIN, DOWN));
+  s.at = NOW + 15 * MIN;
+  s.ok = false;
+  await s.kuma.tick();
+  assert.deepEqual(s.sent, ['Jellyfin is down']);
+  assert.equal(s.disk.doc.down[JELLYFIN.id].told, null);
+  s.ok = true;
+  s.at += MIN;
+  await s.kuma.tick();
+  await s.kuma.tick();
+  assert.deepEqual(s.sent, ['Jellyfin is down', 'Jellyfin is down']);
+  assert.equal(s.disk.doc.down[JELLYFIN.id].told, s.at);
+});
+
+test('a restart forgets nothing and repeats nothing', async () => {
+  const first = service_();
+  await first.kuma.handle(beat(JELLYFIN, DOWN));
+  first.at = NOW + 15 * MIN;
+  await first.kuma.tick();
+  assert.deepEqual(first.sent, ['Jellyfin is down']);
+
+  const second = service_(first.disk);
+  second.at = NOW + 16 * MIN;
+  await second.kuma.tick();
+  assert.deepEqual(second.sent, []);
+  second.at = NOW + 20 * MIN;
+  await second.kuma.handle(beat(JELLYFIN, UP));
+  await second.kuma.tick();
+  assert.deepEqual(second.sent, ['Back to normal: Jellyfin']);
+  assert.deepEqual(second.disk.doc, normalise(null));
+});
+
+test('an unreadable state file is an empty one', async () => {
+  const s = service_({ doc: 'not a state' });
+  await s.kuma.tick();
+  await s.kuma.handle(beat(JELLYFIN, DOWN));
+  assert.equal(s.disk.doc.down[JELLYFIN.id].since, NOW);
+});
+
+test("Kuma's own test message is passed on, its certificate countdown is not", async () => {
+  const s = service_();
+  assert.deepEqual(await s.kuma.handle({ monitor: null, heartbeat: null, msg: 'My webhook Testing' }), { ok: true });
+  await s.kuma.handle({ monitor: null, heartbeat: null, msg: '[a][https://a.tld] server certificate a.tld will be expired in 7 days' });
+  assert.deepEqual(s.sent, ['Uptime Kuma']);
+});

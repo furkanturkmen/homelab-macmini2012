@@ -50,7 +50,9 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 /** Post one message to ntfy. Swallows failure: a lost push is not worth a crash. */
 export async function publish({ title, body, tags, priority = 'default' }) {
-  if (!NTFY_TOPIC) return;
+  // Answers whether the message is off our hands. Without a topic nobody is
+  // listening, which is settled too: there is nothing to try again later.
+  if (!NTFY_TOPIC) return true;
   const headers = { Title: encodeHeader(title), Tags: tags, Priority: priority };
   if (NTFY_USER) headers.Authorization = `Basic ${Buffer.from(`${NTFY_USER}:${NTFY_PASSWORD}`).toString('base64')}`;
   try {
@@ -58,8 +60,10 @@ export async function publish({ title, body, tags, priority = 'default' }) {
       method: 'POST', headers, body, signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) log(`ntfy answered ${res.status} for "${title}"`);
+    return res.ok;
   } catch (err) {
     log(`ntfy failed for "${title}": ${err.message}`);
+    return false;
   }
 }
 

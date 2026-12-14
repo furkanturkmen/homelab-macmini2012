@@ -47,6 +47,7 @@ import { statfs, readFile, writeFile, mkdir, rename } from 'node:fs/promises';
 
 import * as filters from './filters.mjs';
 import * as notify from './notify.mjs';
+import * as kuma from './kuma.mjs';
 import * as stale from './stale.mjs';
 import * as subtitles from './subtitles.mjs';
 import * as animeSubs from './anime-subs.mjs';
@@ -629,6 +630,26 @@ const VERDICTS_PATH = process.env.VERDICTS_PATH || '/data/verdicts.json';
 // Where this service keeps what it is given, the app's logs included. Same
 // volume as everything else here, so it survives a recreate.
 const DATA_DIR = process.env.DATA_DIR || '/data';
+
+// What Uptime Kuma has reported as down, kept across restarts (kuma.mjs).
+const KUMA_STATE_PATH = `${DATA_DIR}/kuma-state.json`;
+const kumaAlerts = kuma.createKuma({
+  publish: notify.publish,
+  log,
+  read: async () => {
+    try {
+      return JSON.parse(await readFile(KUMA_STATE_PATH, 'utf8'));
+    } catch (err) {
+      if (err.code === 'ENOENT') return undefined;
+      throw err;
+    }
+  },
+  write: async (doc) => {
+    await mkdir(DATA_DIR, { recursive: true });
+    await writeFile(`${KUMA_STATE_PATH}.tmp`, JSON.stringify(doc, null, 1), 'utf8');
+    await rename(`${KUMA_STATE_PATH}.tmp`, KUMA_STATE_PATH);
+  },
+});
 
 async function loadVerdicts() {
   try {
@@ -1277,6 +1298,28 @@ const server = createServer(async (req, res) => {
   }
 
   /**
+   * Uptime Kuma's alerts (a Webhook notification there). Kuma only reports;
+   * kuma.mjs decides whether and when anything is said, and in which words.
+   */
+  if (url.pathname === '/notify/kuma' && req.method === 'POST') {
+    if (!inside(internalNets, req.socket.remoteAddress)) {
+      return send(res, 403, { error: 'only from the docker network' });
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readText(req, 64_000));
+    } catch (err) {
+      return send(res, err.status ?? 400, { error: 'expected JSON' });
+    }
+    try {
+      return send(res, 200, await kumaAlerts.handle(payload));
+    } catch (err) {
+      log(`kuma report failed: ${err.message}`);
+      return send(res, 500, { error: err.message });
+    }
+  }
+
+  /**
    * Make Jellyfin match the filter store now, rather than at the next tick.
    *
    * The store (content-filters.json) is the only place a filter is decided.
@@ -1688,6 +1731,9 @@ async function staleTick() {
     log(`stale check failed: ${err.message}`);
   }
 }
+
+// Often enough that "down for 15 minutes" is said within the minute.
+setInterval(() => kumaAlerts.tick().catch((err) => log(`kuma tick failed: ${err.message}`)), 30 * 1000).unref();
 
 const STALE_MS = Number(process.env.STALE_MS) || 60 * 60 * 1000;
 setInterval(staleTick, STALE_MS).unref();
