@@ -31,25 +31,30 @@ const HELP_DEFAULT = 'look up "{say}" in docs/06-push-notifications.md';
 
 /* ------------------------------------------------------------ the services */
 
-const on = (hosts, ports) => (m, at) => hosts.includes(at.host) || ports.includes(at.port);
+// A container name is enough. A port only counts on the homelab itself:
+// port 8080 on the router is the router, not Pi-hole's settings page.
+const on = (hosts, ports) => (m, at) => hosts.includes(at.host) || (at.own && ports.includes(at.port));
+
+// Names that end like this never leave the house, https or not.
+const PRIVATE_NAME = /\.(internal|local|lan|localhost|home\.arpa)$/;
 
 // First match wins, so the particular comes before the general: the filter
-// canary before the request app it lives in, a public name before the
-// service behind it.
+// canary before the request app it lives in and before the public name it
+// may be watched through, a public name before the service behind it.
 const SERVICES = [
+  { key: 'filter-canary', match: (m, at) => at.path.endsWith('/__guard/canary'),
+    name: 'The content filter check', means: 'titles that should be hidden may be visible in the request app.', loud: true },
   { key: 'public',
-    match: (m, at) => at.https && at.host.includes('.') && !isIP(at.host),
+    match: (m, at) => at.https && at.host.includes('.') && !isIP(at.host) && !PRIVATE_NAME.test(at.host),
     name: (m, at) => at.host, means: 'people outside the house cannot reach it.', loud: true },
   { key: 'backup', match: (m) => m.type === 'push',
     name: 'The nightly backup', means: 'the copy of your data outside the house is getting older. Nothing is lost at home.', loud: false },
   { key: 'jellyfin', match: on(['jellyfin'], [8096]),
     name: 'Jellyfin', means: 'nobody can watch films or series.', loud: true },
-  { key: 'dns', match: (m, at) => m.type === 'dns' && at.port === 53,
+  { key: 'dns', match: (m, at) => m.type === 'dns' && at.port === 53 && (at.own || at.host === 'pihole'),
     name: 'Pi-hole', means: 'websites may not open on devices at home.', loud: true },
-  { key: 'dns-upstream', match: (m, at) => m.type === 'dns' && at.port === 5053,
+  { key: 'dns-upstream', match: (m, at) => m.type === 'dns' && at.port === 5053 && at.own,
     name: "Pi-hole's protected line to the internet", means: 'websites may not open on devices at home.', loud: true },
-  { key: 'filter-canary', match: (m, at) => at.path.endsWith('/__guard/canary'),
-    name: 'The content filter check', means: 'titles that should be hidden may be visible in the request app.', loud: true },
   { key: 'seerr', match: on(['jellyseerr', 'seerr-guard'], [5055]),
     name: 'The request app', means: 'nobody can request films or series.', loud: false },
   { key: 'nextcloud', match: on(['nextcloud'], [8081]),
@@ -74,25 +79,37 @@ const SERVICES = [
     name: 'Portainer', means: 'only the container control page. Nothing else is affected.', loud: false },
 ];
 
-/** Where a monitor points: host, port, path, and whether it is https. */
-function address(monitor) {
+const LOCAL = ['localhost', '127.0.0.1', 'host.docker.internal'];
+
+/**
+ * Where a monitor points: host, port, path, whether it is https, and whether
+ * that host is the homelab itself. `own` is the homelab's address on the home
+ * network (HOST_LAN_IP); without it any bare address is taken to be it.
+ */
+function address(monitor, own) {
   let url = null;
   try {
     url = new URL(monitor.url);
   } catch {
     // A push monitor's url is "https://", a DNS monitor has none.
   }
+  // A DNS monitor's target is the resolver it asks, not the name it looks up.
+  const asked = monitor.type === 'dns'
+    ? String(monitor.dns_resolve_server || 'localhost').split(',')[0].trim()
+    : url?.hostname || '';
+  const host = asked.toLowerCase();
   return {
-    host: (url?.hostname || '').toLowerCase(),
+    host,
     port: Number(url?.port) || Number(monitor.port) || null,
     path: url?.pathname || '',
     https: url?.protocol === 'https:',
+    own: LOCAL.includes(host) || (own ? host === own : isIP(host) !== 0),
   };
 }
 
 /** Which service a Kuma monitor watches, and what its absence means. */
-export function service(monitor = {}) {
-  const at = address(monitor);
+export function service(monitor = {}, own = process.env.HOST_LAN_IP) {
+  const at = address(monitor, own);
   const found = SERVICES.find((s) => s.match(monitor, at));
   if (!found) {
     return { key: 'other', name: monitor.name || 'A monitor without a name', means: 'it does not answer.', loud: false };
@@ -141,8 +158,19 @@ export function helpLine(say, template = process.env.ALERT_HELP || HELP_DEFAULT)
   return template.replaceAll('{say}', say);
 }
 
+// Two monitors on one service (by address and by name, or the app and its
+// guard) are one thing to the reader: the one down longest speaks for both.
+function distinct(items) {
+  const byName = new Map();
+  for (const i of items) {
+    const had = byName.get(i.service.name);
+    if (!had || i.since < had.since) byName.set(i.service.name, i);
+  }
+  return [...byName.values()];
+}
+
 // What people notice first, then by name, so the same event always reads the same.
-const inOrder = (items) => [...items].sort((a, b) =>
+const inOrder = (items) => distinct(items).sort((a, b) =>
   Number(b.service.loud) - Number(a.service.loud) || a.service.name.localeCompare(b.service.name));
 
 const longest = (items, now) => howLong(now - Math.min(...items.map((i) => i.since)));
@@ -182,7 +210,9 @@ export function downMessage(items, { now, help, stillDownBefore = [] }) {
         ? ['Why:', ...list.map((i) => `- ${i.service.name}: ${reason(i.why)}`)].join('\n')
         : "Why: they stopped at the same moment, so the cause is probably shared: the homelab's network, or the homelab itself.",
     ];
-  if (stillDownBefore.length) parts.push(`Still down from before: ${joinNames(stillDownBefore)}.`);
+  const now_ = new Set(list.map((i) => i.service.name));
+  const before = [...new Set(stillDownBefore)].filter((name) => !now_.has(name));
+  if (before.length) parts.push(`Still down from before: ${joinNames(before)}.`);
   return {
     title: one ? `${list[0].service.name} is down` : `${list.length} things on the homelab are down`,
     body: parts.join('\n\n'),
@@ -269,7 +299,24 @@ function entry(e) {
 const slim = (m) => ({
   id: m.id ?? null, name: m.name ?? null, type: m.type ?? null,
   url: m.url ?? null, hostname: m.hostname ?? null, port: m.port ?? null,
+  dns_resolve_server: m.dns_resolve_server ?? null,
+  interval: m.interval ?? null, resendInterval: m.resendInterval ?? null,
 });
+
+const HOUR_MS = 60 * 60 * 1000;
+const GROUP_MS = 5 * 60 * 1000;
+
+/**
+ * How long Kuma may be silent about a monitor that is down before it is
+ * clear Kuma has stopped watching it (deleted, paused, in maintenance) or its
+ * "up" got lost. A monitor set to repeat "down" tells us its own rhythm:
+ * three missed repeats, and never less than an hour. One that never repeats
+ * can only be given a long time.
+ */
+function patience(monitor, forgetMs) {
+  const repeat = Number(monitor.interval) * Number(monitor.resendInterval) * 1000;
+  return repeat > 0 ? Math.max(3 * repeat, HOUR_MS) : forgetMs;
+}
 
 const DOWN = 0;
 const UP = 1;
@@ -322,18 +369,23 @@ const asItem = (e) => ({ id: e.monitor.id, service: service(e.monitor), since: e
  * The caller keeps the returned state only if the messages really went out;
  * otherwise it keeps the old one and the same messages come up again.
  */
-export function due(state, now, { holdMs, remindMs, forgetMs, help }) {
+export function due(state, now, { holdMs, remindMs, forgetMs, help, groupMs = GROUP_MS }) {
   const next = structuredClone(state);
   const messages = [];
 
   // Kuma repeats "down" while a monitor is down. One it has stopped
   // mentioning was deleted or paused there and will never come "up".
   for (const [id, e] of Object.entries(next.down)) {
-    if (now - e.seen >= forgetMs) delete next.down[id];
+    if (now - e.seen >= patience(e.monitor, forgetMs)) delete next.down[id];
   }
 
   const entries = Object.values(next.down);
-  const fresh = entries.filter((e) => !e.told && now - e.since >= holdMs);
+  const waited = entries.filter((e) => !e.told && now - e.since >= holdMs);
+  // Monitors run on their own clocks, so one cause shows up as reports a
+  // minute or two apart. What went down close to the first one is the same
+  // event and goes into the same message, a little before its own wait is up.
+  const first = Math.min(...waited.map((e) => e.since));
+  const fresh = waited.length ? entries.filter((e) => !e.told && e.since - first <= groupMs) : [];
   const open = entries.filter((e) => e.told);
 
   if (fresh.length) {

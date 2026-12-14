@@ -151,8 +151,12 @@ Settings → Notifications → **Setup Notification**:
   **Test**: a message titled `Uptime Kuma` arrives
 
 On each monitor, set **Resend Notification if Down X times consecutively**
-to 10. Kuma then keeps saying "still down", which is how a monitor you later
-delete or pause is told apart from one that is really still down.
+to 10 (to 1 on a monitor that checks less often than every five minutes, like
+the backup's). Kuma then keeps saying "still down", which is how a monitor you
+later delete, pause or put in maintenance is told apart from one that is
+really still down: after three missed repeats it is quietly let go. Without
+this setting that takes a week, with a daily "Still down" about something
+that may be fine.
 
 What arrives:
 
@@ -178,9 +182,10 @@ Why: it does not answer at all (stopped, restarting, or the network is down).
   arrive at normal priority.
 - **One reminder a day** while it lasts (`KUMA_REMIND_MS`), and one
   `Back to normal: Jellyfin` when everything that was reported answers again.
-- Services are recognised by container name or published port, so it does not
-  matter what you call a monitor. A monitor of something else is reported
-  under its own name.
+- Services are recognised by container name, or by their port on the
+  homelab's own address (`HOST_LAN_IP`), so it does not matter what you call a
+  monitor. A monitor of something else (the router, a NAS) is reported under
+  its own name. Two monitors on the same service count as one thing.
 - Kuma's own certificate countdown is dropped: cert-guard
   ([Phase 10](10-public-relay.md#a-certificate-cannot-renew)) reports a
   certificate that will not renew, with the date and the reason.

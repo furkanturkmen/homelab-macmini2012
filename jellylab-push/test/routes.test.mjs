@@ -216,3 +216,17 @@ test('a relay visitor cannot put words on the phone through Kuma\'s door', async
 test('a Kuma report that is not JSON is refused', async () => {
   assert.equal((await kumaPost('status=down')).status, 400);
 });
+
+test('a caller from outside the docker network is refused at Kuma\'s door', async () => {
+  // Same machine, another loopback address: not in INTERNAL_NETWORKS above.
+  const status = await new Promise((resolve, reject) => {
+    const { port } = new URL(base);
+    const req = http.request({
+      host: '127.0.0.1', port, localAddress: '127.0.0.2', path: '/notify/kuma', method: 'POST',
+      headers: { 'content-type': 'application/json' },
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(KUMA_DOWN);
+  });
+  assert.equal(status, 403);
+});

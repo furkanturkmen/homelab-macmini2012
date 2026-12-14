@@ -705,6 +705,12 @@ services:
       NTFY_PASSWORD: "${NTFY_PASSWORD}"
       # The household's own "What to do" sentence for alerts (kuma.mjs).
       ALERT_HELP: "${ALERT_HELP:-}"
+      # How long something must be down before it is said, and how often it
+      # is repeated while it lasts. Empty = 15 minutes and once a day.
+      KUMA_HOLD_MS: "${KUMA_HOLD_MS:-}"
+      KUMA_REMIND_MS: "${KUMA_REMIND_MS:-}"
+      # So a port number only names a service on this machine (kuma.mjs).
+      HOST_LAN_IP: "${HOST_LAN_IP}"
       DEVICES_FILE: "/data/devices.json"
       # Read-only use of the *arr queues, so /downloads can page through the
       # whole thing. The keys live in .env, which is gitignored - the app asks

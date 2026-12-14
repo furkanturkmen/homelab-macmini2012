@@ -427,3 +427,99 @@ test("Kuma's own test message is passed on, its certificate countdown is not", a
   await s.kuma.handle({ monitor: null, heartbeat: null, msg: '[a][https://a.tld] server certificate a.tld will be expired in 7 days' });
   assert.deepEqual(s.sent, ['Uptime Kuma']);
 });
+
+/* -------------------------------------------- what the review turned up */
+
+import { readFile as readRepoFile } from 'node:fs/promises';
+import { optionsFromEnv } from '../kuma.mjs';
+
+test('monitors that fail a minute or two apart are still one event', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.kuma(0.6, SONARR, DOWN);
+  s.kuma(1.3, RADARR, DOWN);
+  const [m] = s.tick(15);
+  assert.equal(m.title, '3 things on the homelab are down');
+  assert.match(m.body, /cause is probably shared/);
+  assert.deepEqual(s.tick(16), []);
+  assert.deepEqual(s.tick(17), []);
+  assert.deepEqual(s.said, ['3 things on the homelab are down']);
+});
+
+test('something that went down much later is not pulled into the message early', () => {
+  const s = story();
+  s.kuma(0, JELLYFIN, DOWN);
+  s.kuma(9, PROWLARR, DOWN);
+  assert.equal(s.tick(15)[0].title, 'Jellyfin is down');
+  assert.equal(s.tick(24)[0].title, 'Prowlarr is down');
+});
+
+test('a monitor Kuma should be repeating, and is not, is let go within hours', () => {
+  const s = story();
+  const watched = { ...JELLYFIN, interval: 60, resendInterval: 10 };
+  s.kuma(0, watched, DOWN);
+  s.tick(15);
+  s.kuma(25, watched, DOWN);
+  assert.ok(s.state.down[JELLYFIN.id]);
+  s.tick(80);
+  assert.ok(s.state.down[JELLYFIN.id], 'an hour of silence is not yet proof');
+  s.tick(90);
+  assert.equal(s.state.down[JELLYFIN.id], undefined);
+  s.tick(15 + 24 * 60);
+  assert.deepEqual(s.said, ['Jellyfin is down']);
+});
+
+test('a slow monitor is given the time its own repeats take', () => {
+  const s = story();
+  const backup = { id: 'b', name: 'Backup', type: 'push', url: 'https://', interval: 93600, resendInterval: 1 };
+  s.kuma(0, backup, DOWN);
+  s.tick(15);
+  assert.equal(s.tick(15 + 24 * 60)[0].title, 'Still down: The nightly backup');
+  s.tick(3 * 26 * 60 + 1);
+  assert.equal(s.state.down.b, undefined);
+});
+
+test('two monitors on one service are one thing', () => {
+  const guard = http('g', 'http://seerr-guard:5055/__guard/health');
+  const seerr = http('s', 'http://jellyseerr:5055');
+  const m = downMessage([item(guard, 15), item(seerr, 16)], { now: NOW, help: HELP });
+  assert.equal(m.title, 'The request app is down');
+  assert.match(m.body, /^The request app has not answered for 16 minutes\./);
+  assert.equal(backMessage([item(guard), item(seerr)], { now: NOW }).title, 'Back to normal: The request app');
+  const later = downMessage([item(PROWLARR)], { now: NOW, help: HELP, stillDownBefore: ['The request app', 'The request app', 'Prowlarr'] });
+  assert.ok(later.body.endsWith('\n\nStill down from before: The request app.'));
+});
+
+test('a port only names a service on the homelab itself', () => {
+  const own = '192.168.1.10';
+  assert.equal(service(http('Router', 'http://192.168.1.1:8080'), own).name, 'Router');
+  assert.equal(service(http('NAS', 'http://192.168.1.30:9000'), own).name, 'NAS');
+  assert.equal(service(http('p', 'http://192.168.1.10:8080/admin'), own).key, 'pihole-page');
+  assert.equal(service(http('j', 'http://localhost:8096'), own).key, 'jellyfin');
+  assert.equal(service(http('j', 'http://jellyfin:8096'), own).key, 'jellyfin');
+  const dns = (server) => ({ name: 'Other DNS', type: 'dns', hostname: 'example.com', port: 53, dns_resolve_server: server });
+  assert.equal(service(dns('1.1.1.1'), own).name, 'Other DNS');
+  assert.equal(service(dns('192.168.1.10'), own).key, 'dns');
+  assert.equal(service(dns('pihole'), own).key, 'dns');
+});
+
+test('a private https name is not "people outside the house"', () => {
+  for (const host of ['nas.homelab.internal', 'printer.local', 'box.lan', 'x.home.arpa']) {
+    assert.equal(service(http('Private thing', `https://${host}`)).name, 'Private thing', host);
+  }
+});
+
+test('the filter check keeps its meaning when it is watched through a public name', () => {
+  const s = service({ name: 'c', type: 'keyword', url: 'https://requests.yourdomain.tld/__guard/canary' });
+  assert.equal(s.key, 'filter-canary');
+});
+
+test('the waits can really be set', async () => {
+  assert.equal(optionsFromEnv({ KUMA_HOLD_MS: '120000' }).holdMs, 120000);
+  assert.equal(optionsFromEnv({ KUMA_HOLD_MS: '' }).holdMs, 15 * MIN);
+  assert.equal(optionsFromEnv({ KUMA_REMIND_MS: '3600000' }).remindMs, HOUR);
+  const compose = await readRepoFile(new URL('../../docker-compose.yml', import.meta.url), 'utf8');
+  for (const name of ['KUMA_HOLD_MS', 'KUMA_REMIND_MS', 'HOST_LAN_IP', 'ALERT_HELP']) {
+    assert.match(compose, new RegExp(`^      ${name}: `, 'm'), name);
+  }
+});
